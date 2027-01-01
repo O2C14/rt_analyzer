@@ -309,12 +309,138 @@ static void test_synthetic_mhdt8m() {
   }
 }
 
+static void test_synthetic_mhdt4m() {
+  // Synthesize a 40 MSps mHDT EDR4 burst: 83 us preamble (10 us CW at -75..-67 us) + 11-sym 2 Msps Sync + 270B payload + 10-sym trailer
+  const double fs = 40e6;
+  const int sps40 = 20;  // 2.000 Msps
+  const float off_mhz = -5.0f;
+  const float cfo_hz = 64400.0f;
+
+  static constexpr uint8_t kSyncT[10] = {1, 3, 1, 3, 1, 3, 3, 1, 1, 1};
+  static constexpr float kAng[4] = {0.78539816f, 2.35619449f, -0.78539816f, -2.35619449f};
+  const int n_bytes = 270;
+  std::vector<uint8_t> tx_bytes(static_cast<size_t>(n_bytes));
+  for (int i = 0; i < n_bytes; ++i) tx_bytes[size_t(i)] = uint8_t((i * 53 + 0xA5) & 0xFF);
+
+  std::vector<uint8_t> trans;
+  for (int m = 0; m < 10; ++m) trans.push_back(kSyncT[m]);
+  for (int i = 0; i < n_bytes; ++i) {
+    uint8_t b = tx_bytes[size_t(i)];
+    for (int k = 0; k < 4; ++k) {
+      uint8_t b0 = (b >> (2 * k)) & 1u;
+      uint8_t b1 = (b >> (2 * k + 1)) & 1u;
+      trans.push_back(uint8_t((b0 << 1) | b1));
+    }
+  }
+  for (int m = 0; m < 10; ++m) trans.push_back(0u);  // 10-sym all-zero (+pi/4) trailer
+
+  const int lead_samps = 100 * 40;  // 17 us pad + 83 us preamble
+  const int total_samps = lead_samps + int(trans.size() + 20) * sps40;
+  std::vector<std::complex<float>> bb(static_cast<size_t>(total_samps), {0.0f, 0.0f});
+  // 10 us CW preamble at lead_samps - 76*40 .. lead_samps - 66*40 + active pre-sync
+  for (int i = lead_samps - 80 * 40; i < lead_samps; ++i) bb[size_t(i)] = {500.0f, 0.0f};
+  float phase = 0.0f;
+  bb[size_t(lead_samps)] = {500.0f, 0.0f};
+  for (size_t k = 0; k < trans.size(); ++k) {
+    phase += kAng[trans[k]];
+    std::complex<float> pt(500.0f * std::cos(phase), 500.0f * std::sin(phase));
+    for (int j = 0; j < sps40; ++j) bb[size_t(lead_samps + (int(k) + 1) * sps40 + j)] = pt;
+  }
+
+  std::vector<std::complex<float>> iq40(static_cast<size_t>(total_samps));
+  double w = 2.0 * M_PI * (double(off_mhz) * 1e6 + double(cfo_hz)) / fs;
+  for (int i = 0; i < total_samps; ++i) {
+    float c = float(std::cos(w * i)), s = float(std::sin(w * i));
+    iq40[size_t(i)] = {bb[size_t(i)].real() * c - bb[size_t(i)].imag() * s,
+                       bb[size_t(i)].real() * s + bb[size_t(i)].imag() * c};
+  }
+
+  auto res = demod_mhdt_burst(iq40.data(), iq40.size(), off_mhz, fs, true);
+  CHECK(res.has_value(), "Synthetic mHDT 4M burst locked");
+  if (res) {
+    CHECK(res->phy == Phy::MHDT4M, "mHDT PHY is MHDT4M");
+    CHECK(int(res->bytes.size()) == n_bytes, "mHDT 4M payload byte count == 270");
+    int bit_errs = 0;
+    for (size_t i = 0; i < std::min(res->bytes.size(), tx_bytes.size()); ++i) {
+      bit_errs += __builtin_popcount(res->bytes[i] ^ tx_bytes[i]);
+    }
+    CHECK(bit_errs == 0, "mHDT 4M synthetic 2160 bits decoded with 0 errors");
+    CHECK(std::abs(res->cfo_hz - cfo_hz) < 3000.0f, "mHDT 4M CFO accurate within 3 kHz");
+    std::printf("[PASS] test_synthetic_mhdt4m (bytes=%zu, bit_errs=%d, cfo=%.1f/%.1f Hz, evm=%.1f%%, tr=%d)\n",
+                res->bytes.size(), bit_errs, res->cfo_hz, cfo_hz, res->evm_pct, res->trailer_syms);
+  }
+}
+
+static void test_synthetic_mhdt6m() {
+  // Synthesize a 40 MSps mHDT EDR6 burst: 2.000 Msps 8DPSK (6 Mbps), 270B = 720 symbols + 10-sym trailer
+  const double fs = 40e6;
+  const int sps40 = 20;  // 2.000 Msps
+  const float off_mhz = 4.0f;
+  const float cfo_hz = -48000.0f;
+
+  // EDR Sync in 8-sector (0=0,1=+45,2=+90,3=+135,4=180,5=-135,6=-90,7=-45)
+  static constexpr uint8_t kSyncS8[10] = {3, 5, 3, 5, 3, 5, 5, 3, 3, 3};
+  // Inverse of kP8ToBits3={{0,0,0},{0,0,1},{0,1,1},{0,1,0},{1,1,0},{1,1,1},{1,0,1},{1,0,0}}
+  static constexpr uint8_t kBits3ToSec[8] = {0, 1, 3, 2, 7, 6, 4, 5};
+  const int n_bytes = 270;
+  std::vector<uint8_t> tx_bytes(static_cast<size_t>(n_bytes));
+  for (int i = 0; i < n_bytes; ++i) tx_bytes[size_t(i)] = uint8_t((i * 71 + 0x3C) & 0xFF);
+
+  std::vector<uint8_t> secs;
+  for (int m = 0; m < 10; ++m) secs.push_back(kSyncS8[m]);
+  const int total_bits = n_bytes * 8;
+  for (int bi = 0; bi < total_bits; bi += 3) {
+    uint8_t b0 = (tx_bytes[size_t(bi >> 3)] >> (bi & 7)) & 1u;
+    uint8_t b1 = (tx_bytes[size_t((bi + 1) >> 3)] >> ((bi + 1) & 7)) & 1u;
+    uint8_t b2 = (tx_bytes[size_t((bi + 2) >> 3)] >> ((bi + 2) & 7)) & 1u;
+    secs.push_back(kBits3ToSec[(b0 << 2) | (b1 << 1) | b2]);
+  }
+  for (int m = 0; m < 10; ++m) secs.push_back(0u);  // 10-sym 0-deg trailer
+
+  const int lead_samps = 100 * 40;
+  const int total_samps = lead_samps + int(secs.size() + 20) * sps40;
+  std::vector<std::complex<float>> bb(static_cast<size_t>(total_samps), {0.0f, 0.0f});
+  for (int i = lead_samps - 80 * 40; i < lead_samps; ++i) bb[size_t(i)] = {500.0f, 0.0f};
+  float phase = 0.0f;
+  bb[size_t(lead_samps)] = {500.0f, 0.0f};
+  for (size_t k = 0; k < secs.size(); ++k) {
+    phase += float(secs[k]) * (3.14159265f * 0.25f);
+    std::complex<float> pt(500.0f * std::cos(phase), 500.0f * std::sin(phase));
+    for (int j = 0; j < sps40; ++j) bb[size_t(lead_samps + (int(k) + 1) * sps40 + j)] = pt;
+  }
+
+  std::vector<std::complex<float>> iq40(static_cast<size_t>(total_samps));
+  double w = 2.0 * M_PI * (double(off_mhz) * 1e6 + double(cfo_hz)) / fs;
+  for (int i = 0; i < total_samps; ++i) {
+    float c = float(std::cos(w * i)), s = float(std::sin(w * i));
+    iq40[size_t(i)] = {bb[size_t(i)].real() * c - bb[size_t(i)].imag() * s,
+                       bb[size_t(i)].real() * s + bb[size_t(i)].imag() * c};
+  }
+
+  auto res = demod_mhdt_burst(iq40.data(), iq40.size(), off_mhz, fs, true);
+  CHECK(res.has_value(), "Synthetic mHDT 6M burst locked");
+  if (res) {
+    CHECK(res->phy == Phy::MHDT6M, "mHDT PHY is MHDT6M");
+    CHECK(int(res->bytes.size()) == n_bytes, "mHDT 6M payload byte count == 270");
+    int bit_errs = 0;
+    for (size_t i = 0; i < std::min(res->bytes.size(), tx_bytes.size()); ++i) {
+      bit_errs += __builtin_popcount(res->bytes[i] ^ tx_bytes[i]);
+    }
+    CHECK(bit_errs == 0, "mHDT 6M synthetic 2160 bits decoded with 0 errors");
+    CHECK(std::abs(res->cfo_hz - cfo_hz) < 3000.0f, "mHDT 6M CFO accurate within 3 kHz");
+    std::printf("[PASS] test_synthetic_mhdt6m (bytes=%zu, bit_errs=%d, cfo=%.1f/%.1f Hz, evm=%.1f%%, tr=%d)\n",
+                res->bytes.size(), bit_errs, res->cfo_hz, cfo_hz, res->evm_pct, res->trailer_syms);
+  }
+}
+
 int main() {
   test_ble_crc24();
   test_classic_bch();
   test_classic_hec_crc_fec();
   test_synthetic_edr3m();
   test_matlab_ac_sync_cfo();
+  test_synthetic_mhdt4m();
+  test_synthetic_mhdt6m();
   test_synthetic_mhdt8m();
   test_wireshark_bridge();
   if (g_fails) {

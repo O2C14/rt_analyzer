@@ -249,7 +249,7 @@ class BurstDetectorImpl : public BurstDetector {
         int s_beg = s_end - len;
         if (len >= 12) {
           for (int k = s_beg; k < s_end; ++k) cand[size_t(k)] = 0;
-        } else if (len >= 4) {
+        } else if (len >= 3) {
           // Sticky center bin: if a bin inside [s_beg, s_end) is already active, keep tracking it
           // so +-1 MHz spectral jitter does not split a 322 us mHDT burst across adjacent bins!
           int sticky = -1;

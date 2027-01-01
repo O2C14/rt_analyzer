@@ -85,8 +85,8 @@ class BurstDemodulatorImpl : public BurstDemodulator {
     find_classic_sync_hits(bb8_, fm_, pwr_, targets, cfg_, sync_hits_);
     if (sync_hits_.empty()) {
       // 4. Wideband mHDT (4 Msps pi/4-DQPSK = 8 Mbps) path when BLE & BR/EDR did not claim this burst
-      if (job.bw_bins >= 4 && job.peak_snr_db >= 14.0f && n >= size_t(80 * 40) && n <= size_t(2000 * 40)) {
-        auto mhdt = demod_mhdt_burst(iq40, n, float(job.off_mhz), cfg_.fs_hz, cfg_.keep_diag);
+      if (job.bw_bins >= 2 && job.peak_snr_db >= 14.0f && n >= size_t(80 * 40) && n <= size_t(2500 * 40)) {
+        auto mhdt = demod_mhdt_burst(iq40, n, float(job.off_mhz), cfg_.fs_hz, cfg_.keep_diag, job.bw_bins);
         if (mhdt) {
           if (out.size() > start_out) out.resize(start_out);  // drop any unconfirmed blind BLE guess
           PhyPacket pp;

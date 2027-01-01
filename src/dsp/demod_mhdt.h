@@ -29,6 +29,7 @@ struct MhdtResult {
 
 // Demodulate a wideband mHDT burst directly from 40 MSps IQ (NCO + 4 Msps RRC sps=10).
 std::optional<MhdtResult> demod_mhdt_burst(const std::complex<float>* iq40, size_t n,
-                                           float off_mhz, double fs_hz, bool keep_diag);
+                                           float off_mhz, double fs_hz, bool keep_diag,
+                                           int bw_bins = 4);
 
 }  // namespace rta
