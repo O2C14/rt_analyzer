@@ -6,6 +6,7 @@
 #include "core/types.h"
 #include "dsp/dsp.h"
 #include "proto/proto.h"
+#include "proto/key_store.h"
 #include "source/iq_source.h"
 #include "wireshark/ws_bridge.h"
 #include <atomic>
@@ -52,6 +53,12 @@ class Engine {
   void add_le_aa(uint32_t aa, int64_t crc_init);
   void add_bredr_lap(uint32_t lap, int uap);
 
+  // Key management & retroactive decryption + secondary Wireshark dissection
+  KeyStore& key_store() { return key_store_; }
+  const KeyStore& key_store() const { return key_store_; }
+  DecryptReport apply_key_to_target(const KeyEntry& key);
+  DecryptReport apply_all_keys();
+
   // Data access for UI / CLI
   PacketStore& store() { return store_; }
   const PacketStore& store() const { return store_; }
@@ -71,6 +78,7 @@ class Engine {
   EngineConfig cfg_;
   SampleRing ring_;
   PacketStore store_;
+  KeyStore key_store_;
 
   std::unique_ptr<IqSource> source_;
   std::unique_ptr<BurstDetector> detector_;

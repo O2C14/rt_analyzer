@@ -1,0 +1,75 @@
+// Self-contained Bluetooth cryptographic primitives:
+// - FIPS-197 AES-128 block cipher
+// - BLE Session Key derivation (SK = e(LTK, SKD)) and AES-128-CCM (MIC verify)
+// - Classic BR/EDR E0 4-LFSR stream cipher and Secure Connections AES-CCM
+// - Hex / BD_ADDR parsing helpers
+#pragma once
+#include <array>
+#include <cstdint>
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace rta {
+
+// FIPS-197 AES-128 single-block encryption (big-endian 16-byte key and block).
+void aes128_encrypt_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
+
+// BLE Session Key derivation (Bluetooth Core Spec Vol 6 Part E §1):
+//   ltk_be:  16-byte LTK in standard MSB-first (display/Wireshark) order.
+//   skd_ota: 16-byte SKDm(8) || SKDs(8) in OTA LSB-first order.
+// Returns 16-byte session key SK in MSB-first order ready for AES-CCM.
+std::array<uint8_t, 16> ble_derive_sk(const uint8_t ltk_be[16], const uint8_t skd_ota[16]);
+
+// BLE AES-128-CCM encryption (for unit tests & verification).
+//   sk_be: 16-byte session key (MSB-first).
+//   iv_ota: 8-byte IVm(4) || IVs(4) (OTA LSB-first).
+//   pkt_counter: 39-bit packet counter.
+//   dir_c2p: true for Central->Peripheral (dirBit=1), false for Peripheral->Central (dirBit=0).
+//   hdr0: BLE Data Channel PDU header byte 0 (AAD = hdr0 & 0xE3).
+//   plaintext: input plaintext bytes.
+//   ciphertext_plus_mic_out: output ciphertext + 4-byte MIC.
+bool ble_ccm_encrypt(const uint8_t sk_be[16], const uint8_t iv_ota[8],
+                     uint64_t pkt_counter, bool dir_c2p, uint8_t hdr0,
+                     const uint8_t* plaintext, size_t len,
+                     std::vector<uint8_t>& ciphertext_plus_mic_out);
+
+// BLE AES-128-CCM decryption + 4-byte MIC verification.
+//   ciphertext_plus_mic: encrypted payload including trailing 4-byte MIC (len >= 5).
+//   Returns true iff MIC matches; plaintext_out has size (len - 4).
+bool ble_ccm_decrypt(const uint8_t sk_be[16], const uint8_t iv_ota[8],
+                     uint64_t pkt_counter, bool dir_c2p, uint8_t hdr0,
+                     const uint8_t* ciphertext_plus_mic, size_t len,
+                     std::vector<uint8_t>& plaintext_out);
+
+// Classic BR/EDR E0 stream cipher keystream generator (Bluetooth Core Spec Vol 2 Part H §2.4).
+//   kc_prime: encryption key (1..16 bytes, LSB-first).
+//   bd_addr:  6-byte master BD_ADDR (LSB-first: LAP[0..2], UAP[3], NAP[4..5]).
+//   clk26:    26-bit master clock CLK[26:1].
+//   nbytes:   number of keystream bytes to generate.
+void bredr_e0_keystream(const uint8_t* kc_prime, size_t kc_len,
+                        const uint8_t bd_addr[6], uint32_t clk26,
+                        uint8_t* out_ks, size_t nbytes);
+
+// Classic BR/EDR E0 XOR encrypt/decrypt (symmetric).
+void bredr_e0_crypt(const uint8_t* kc_prime, size_t kc_len,
+                    const uint8_t bd_addr[6], uint32_t clk26,
+                    const uint8_t* in, size_t nbytes,
+                    std::vector<uint8_t>& out);
+
+// Classic BR/EDR Secure Connections AES-CCM decryption + 4-byte MIC verification.
+//   key_be: 16-byte link encryption key (MSB-first).
+//   nonce13: 13-byte CCM nonce.
+//   aad: 1-byte AAD (LLID + PFLOW).
+bool bredr_ccm_decrypt(const uint8_t key_be[16], const uint8_t nonce13[13],
+                       uint8_t aad, const uint8_t* cipher_plus_mic, size_t len,
+                       std::vector<uint8_t>& plaintext_out);
+
+// Utility helpers for hex strings (ignores spaces, ':', '-', "0x" prefix).
+bool hex_to_bytes(const std::string& hex, std::vector<uint8_t>& out);
+std::string bytes_to_hex(const uint8_t* data, size_t len, bool uppercase = true);
+std::string bytes_to_hex(const std::vector<uint8_t>& data, bool uppercase = true);
+// Normalize a target string (e.g., "0x50655dab" -> "0x50655DAB", "aa:bb:cc:dd:ee:ff" -> "AA:BB:CC:DD:EE:FF").
+std::string normalize_target_str(const std::string& s);
+
+}  // namespace rta

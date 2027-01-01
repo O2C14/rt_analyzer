@@ -73,6 +73,18 @@ void PacketStore::attach_ws(WsResult&& res) {
   e.has_ws = true;
 }
 
+bool PacketStore::update_packet(uint64_t id, const Packet& updated) {
+  std::unique_lock<std::shared_mutex> lk(pkt_mtx_);
+  auto it = id_to_idx_.find(id);
+  if (it == id_to_idx_.end()) return false;
+  auto& e = pkts_[it->second];
+  e.pkt = updated;
+  e.pkt.id = id;
+  e.has_ws = false;
+  e.ws = WsResult{};
+  return true;
+}
+
 void PacketStore::push_spectrum(const SpectrumRow& row) {
   std::lock_guard<std::mutex> lk(spec_mtx_);
   spec_rows_.push_back(row);

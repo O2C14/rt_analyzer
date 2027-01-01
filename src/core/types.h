@@ -122,6 +122,15 @@ struct PhyPacket {
 // ----------------------------------------------------------------------------------------------
 enum class PktKind : uint8_t { LE = 0, BREDR = 1, Marker = 2 };
 enum class PktStatus : uint8_t { Ok = 0, CrcError = 1, HecError = 2, Partial = 3, Unknown = 4 };
+enum class EncState : uint8_t { Unknown = 0, Plaintext = 1, Encrypted = 2, Decrypted = 3 };
+inline const char* enc_state_name(EncState e) {
+  switch (e) {
+    case EncState::Plaintext: return "Plain";
+    case EncState::Encrypted: return "Enc";
+    case EncState::Decrypted: return "Dec";
+    default: return "";
+  }
+}
 
 struct Packet {
   uint64_t id = 0;                  // monotonically increasing in time order
@@ -149,6 +158,13 @@ struct Packet {
   std::vector<uint8_t> bytes;       // BLE: AA(4)+PDU+CRC(3) ; BR/EDR: dewhitened header(3B packed 18 bit)+payload
   std::string type_name;            // e.g. "ADV_IND", "LL_DATA", "POLL", "2-DH5"
   std::string summary;              // own short summary (used until Wireshark info arrives)
+
+  // encryption / decryption state & metadata for retroactive decryption
+  EncState enc_state = EncState::Unknown;
+  uint8_t  llid = 0;                // BLE LLID (1/2/3) or Classic payload LLID (0/1/2/3)
+  uint32_t bt_hdr18 = 0;            // BR/EDR 18-bit packet header (for rebuilding DLT 255)
+  bool     bt_hec_ok = false;       // BR/EDR HEC verified
+  std::vector<uint8_t> raw_cipher;  // preserved encrypted payload bytes (incl. 4B MIC for BLE/SC)
 
   // pcap record for the Wireshark backend
   uint32_t dlt = 0;                 // 256 = BLUETOOTH_LE_LL_WITH_PHDR, 255 = BLUETOOTH_BREDR_BB

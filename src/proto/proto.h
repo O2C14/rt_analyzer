@@ -23,6 +23,10 @@ struct LinkInfo {
   uint64_t pkts = 0, pkts_ok = 0;
   int64_t  first_seen = 0, last_seen = 0;   // sample indices
   bool     blind = false;                   // discovered blindly (no CONNECT_IND / FHS seen)
+  EncState enc_state = EncState::Unknown;
+  bool     has_enc_params = false;          // true if SKDm/IVm + SKDs/IVs captured
+  std::array<uint8_t, 16> skd{};            // BLE SKDm(8) || SKDs(8) in OTA order
+  std::array<uint8_t, 8>  iv{};             // BLE IVm(4) || IVs(4) in OTA order
 };
 
 struct DeviceInfo {
@@ -51,9 +55,25 @@ class ProtocolLayer {
   virtual void add_le_aa(uint32_t aa, int64_t crc_init /* -1 unknown */) = 0;
   virtual void add_bredr_lap(uint32_t lap, int uap /* -1 unknown */) = 0;
   virtual void set_le_ltk(uint32_t aa, const std::vector<uint8_t>& ltk) { (void)aa; (void)ltk; }
+  virtual bool get_le_enc_params(uint32_t aa, std::array<uint8_t, 16>& skd_out,
+                                 std::array<uint8_t, 8>& iv_out) const {
+    (void)aa; (void)skd_out; (void)iv_out; return false;
+  }
   virtual void reset() = 0;
 };
 std::unique_ptr<ProtocolLayer> make_protocol_layer(ProtocolLayer::PacketCb cb);
+
+// Wireshark DLT 256 (BLE LL + PHDR) and DLT 255 (BR/EDR Baseband) frame builders.
+std::vector<uint8_t> build_dlt256(int rf_ch, float rssi_dbm, Phy phy, uint32_t aa,
+                                  uint8_t aa_errs, const std::vector<uint8_t>& pdu_with_crc,
+                                  bool crc_checked, bool crc_ok,
+                                  bool decrypted = false, bool mic_ok = false);
+
+std::vector<uint8_t> build_dlt255(int rf_ch, float rssi_dbm, Phy phy, uint32_t lap,
+                                  int uap, uint32_t hdr18, bool has_hdr, bool hec_ok,
+                                  bool crc_checked, bool crc_ok, bool is_acl,
+                                  int fec_corrected, const std::vector<uint8_t>& bb_pay,
+                                  bool payload_plaintext = false, bool mic_ok = false);
 
 // ---------------------------------------------------------------------------------------------
 // pcap / pcapng helpers (Wireshark link types)

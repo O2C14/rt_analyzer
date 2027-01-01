@@ -35,6 +35,9 @@ class PacketStore {
   // Producer: attach Wireshark dissection result to an existing packet_id
   void attach_ws(WsResult&& res);
 
+  // Retroactive update (e.g., after decryption): replaces packet & clears stale Wireshark dissection
+  bool update_packet(uint64_t id, const Packet& updated);
+
   // Producer: push a new spectrum row
   void push_spectrum(const SpectrumRow& row);
 

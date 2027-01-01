@@ -54,16 +54,23 @@ std::string extract_ad_name(const uint8_t* data, size_t len) {
   return {};
 }
 
+}  // namespace
+
 // Build Wireshark DLT 256 (LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR) frame
 std::vector<uint8_t> build_dlt256(int rf_ch, float rssi_dbm, Phy phy, uint32_t aa,
                                   uint8_t aa_errs, const std::vector<uint8_t>& pdu_with_crc,
-                                  bool crc_checked, bool crc_ok) {
+                                  bool crc_checked, bool crc_ok,
+                                  bool decrypted, bool mic_ok) {
   std::vector<uint8_t> fr;
   fr.reserve(10 + 4 + pdu_with_crc.size());
   uint8_t ch_idx = (rf_ch >= 0 && rf_ch <= 78) ? uint8_t(rf_ch / 2) : 0;
   int8_t sig_pwr = int8_t(std::max(-127, std::min(20, int(std::lround(rssi_dbm)))));
   int8_t noise_pwr = -95;
   uint16_t flags = 0x0001u | 0x0002u;  // dewhitened | signal_power valid
+  if (decrypted) {
+    flags |= 0x0008u;                  // btle_rf.flags.decrypted
+    if (mic_ok) flags |= 0x1000u | 0x2000u;  // mic_checked | mic_valid
+  }
   if (crc_checked) {
     flags |= 0x0400u;
     if (crc_ok) flags |= 0x0800u;
@@ -87,7 +94,8 @@ std::vector<uint8_t> build_dlt256(int rf_ch, float rssi_dbm, Phy phy, uint32_t a
 std::vector<uint8_t> build_dlt255(int rf_ch, float rssi_dbm, Phy phy, uint32_t lap,
                                   int uap, uint32_t hdr18, bool has_hdr, bool hec_ok,
                                   bool crc_checked, bool crc_ok, bool is_acl,
-                                  int fec_corrected, const std::vector<uint8_t>& bb_pay) {
+                                  int fec_corrected, const std::vector<uint8_t>& bb_pay,
+                                  bool payload_plaintext, bool mic_ok) {
   std::vector<uint8_t> fr;
   fr.reserve(22 + bb_pay.size());
   auto put16 = [&](uint16_t x) { fr.push_back(uint8_t(x & 0xFF)); fr.push_back(uint8_t(x >> 8)); };
@@ -107,6 +115,7 @@ std::vector<uint8_t> build_dlt255(int rf_ch, float rssi_dbm, Phy phy, uint32_t l
                                     : (lap & 0xFFFFFFu);
   uint16_t flags = 0x0002u | 0x0004u | 0x0010u;  // sig_pwr | noise_pwr | ref_lap
   if (has_hdr) flags |= 0x0001u;                 // dewhitened
+  if (payload_plaintext) flags |= 0x0008u;       // btbredr_rf.flags.bredr_payload_decrypted
   if (uap >= 0) flags |= 0x0080u;                // ref_uap valid
   if (!bb_pay.empty()) flags |= 0x0020u;         // data present
   if (hec_ok) flags |= 0x0100u | 0x0200u;
@@ -114,6 +123,7 @@ std::vector<uint8_t> build_dlt255(int rf_ch, float rssi_dbm, Phy phy, uint32_t l
     flags |= 0x0400u;
     if (crc_ok) flags |= 0x0800u;
   }
+  if (mic_ok) flags |= 0x1000u | 0x2000u;        // mic_check | mic_pass
 
   fr.push_back(ch);
   fr.push_back(uint8_t(sig_pwr));
@@ -128,6 +138,24 @@ std::vector<uint8_t> build_dlt255(int rf_ch, float rssi_dbm, Phy phy, uint32_t l
   put16(flags);
   fr.insert(fr.end(), bb_pay.begin(), bb_pay.end());
   return fr;
+}
+
+namespace {
+
+bool looks_like_ble_l2cap_plaintext(const uint8_t* pay, size_t len) {
+  if (len < 4) return false;
+  uint16_t l2_len = uint16_t(pay[0] | (uint16_t(pay[1]) << 8));
+  uint16_t cid    = uint16_t(pay[2] | (uint16_t(pay[3]) << 8));
+  bool valid_cid = (cid == 0x0004 || cid == 0x0005 || cid == 0x0006 || (cid >= 0x0040 && cid <= 0x007F));
+  return valid_cid && l2_len >= 1 && l2_len <= 1024;
+}
+
+bool looks_like_bredr_l2cap_plaintext(const uint8_t* pay, size_t len) {
+  if (len < 4) return false;
+  uint16_t l2_len = uint16_t(pay[0] | (uint16_t(pay[1]) << 8));
+  uint16_t cid    = uint16_t(pay[2] | (uint16_t(pay[3]) << 8));
+  bool valid_cid = (cid == 0x0001 || cid == 0x0002 || cid == 0x0007 || cid >= 0x0040);
+  return valid_cid && l2_len >= 1 && l2_len <= 4096;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +198,9 @@ struct PiconetState {
   uint64_t pkts = 0, pkts_ok = 0;
   int64_t  first_seen = 0, last_seen = 0;
   std::string last_phy = "BR 1M";
+  EncState enc_state = EncState::Unknown;
+  bool     enc_started = false;
+  int      crc_fail_streak = 0;
 
   int slot_index(double ts_us) const {
     return int(std::llround((ts_us - t0_us) / 625.0));
@@ -287,6 +318,11 @@ struct LeConnState {
   Phy      last_phy = Phy::LE1M;
   uint64_t pkts = 0, pkts_ok = 0;
   int64_t  first_seen = 0, last_seen = 0;
+  EncState enc_state = EncState::Unknown;
+  bool     enc_started = false;
+  bool     has_skdm = false, has_skds = false;
+  std::array<uint8_t, 16> skd{};
+  std::array<uint8_t, 8>  iv{};
 };
 
 class ProtocolLayerImpl : public ProtocolLayer {
@@ -334,6 +370,16 @@ class ProtocolLayerImpl : public ProtocolLayer {
     publish_targets_locked();
   }
 
+  bool get_le_enc_params(uint32_t aa, std::array<uint8_t, 16>& skd_out,
+                         std::array<uint8_t, 8>& iv_out) const override {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = le_conns_.find(aa);
+    if (it == le_conns_.end() || !(it->second.has_skdm && it->second.has_skds)) return false;
+    skd_out = it->second.skd;
+    iv_out = it->second.iv;
+    return true;
+  }
+
   void reset() override {
     std::lock_guard<std::mutex> lk(mtx_);
     le_conns_.clear();
@@ -366,6 +412,10 @@ class ProtocolLayerImpl : public ProtocolLayer {
       li.first_seen = c.first_seen;
       li.last_seen = c.last_seen;
       li.blind = c.blind;
+      li.enc_state = c.enc_state;
+      li.has_enc_params = (c.has_skdm && c.has_skds);
+      li.skd = c.skd;
+      li.iv = c.iv;
       out.push_back(std::move(li));
     }
     for (const auto& kv : piconets_) {
@@ -384,6 +434,7 @@ class ProtocolLayerImpl : public ProtocolLayer {
       li.pkts_ok = st.pkts_ok;
       li.first_seen = st.first_seen;
       li.last_seen = st.last_seen;
+      li.enc_state = st.enc_state;
       out.push_back(std::move(li));
     }
     return out;
@@ -568,6 +619,7 @@ class ProtocolLayerImpl : public ProtocolLayer {
                                  p.le_pdu, p.crc_checked, p.crc_ok);
 
     if (p.aa == uint32_t(kBleAdvAA)) {
+      pkt.enc_state = EncState::Plaintext;
       uint8_t ptype = p.le_pdu[0] & 0x0Fu;
       uint8_t plen = p.le_pdu[1] & 0x3Fu;
       pkt.type_name = ble_adv_type_name(ptype);
@@ -617,13 +669,17 @@ class ProtocolLayerImpl : public ProtocolLayer {
     } else {
       uint8_t llid = p.le_pdu[0] & 0x03u;
       uint8_t plen = p.le_pdu[1];
-      if (plen == 0 && llid == 1) pkt.type_name = "LL_EMPTY";
-      else if (llid == 3)         pkt.type_name = "LL_CTRL";
-      else                        pkt.type_name = "LL_DATA";
-      char sbuf[96];
-      std::snprintf(sbuf, sizeof(sbuf), "%s len=%u%s", pkt.type_name.c_str(), plen,
-                    p.crc_ok ? "" : " [CRC ERR]");
-      pkt.summary = sbuf;
+      pkt.llid = llid;
+      if (plen == 0 && llid == 1) {
+        pkt.type_name = "LL_EMPTY";
+        pkt.enc_state = EncState::Plaintext;
+      } else if (llid == 3) {
+        pkt.type_name = "LL_CTRL";
+      } else {
+        pkt.type_name = "LL_DATA";
+      }
+
+      const uint8_t* pay = (p.le_pdu.size() >= size_t(2 + plen)) ? (p.le_pdu.data() + 2) : nullptr;
       std::lock_guard<std::mutex> lk(mtx_);
       auto it = le_conns_.find(p.aa);
       if (it != le_conns_.end()) {
@@ -635,7 +691,58 @@ class ProtocolLayerImpl : public ProtocolLayer {
         pkt.link_id = c.link_id;
         pkt.src = c.central;
         pkt.dst = c.peripheral;
+
+        if (p.crc_ok && pay && plen > 0) {
+          if (llid == 3 && !c.enc_started) {
+            uint8_t op = pay[0];
+            if (op == 0x03 && plen >= 23) {
+              // LL_ENC_REQ: Rand(8), EDIV(2), SKDm(8) @ [11..18], IVm(4) @ [19..22]
+              std::memcpy(c.skd.data(), pay + 11, 8);
+              std::memcpy(c.iv.data(), pay + 19, 4);
+              c.has_skdm = true;
+              pkt.enc_state = EncState::Plaintext;
+            } else if (op == 0x04 && plen >= 13) {
+              // LL_ENC_RSP: SKDs(8) @ [1..8], IVs(4) @ [9..12]
+              std::memcpy(c.skd.data() + 8, pay + 1, 8);
+              std::memcpy(c.iv.data() + 4, pay + 9, 4);
+              c.has_skds = true;
+              pkt.enc_state = EncState::Plaintext;
+            } else if (op == 0x05) {
+              // LL_START_ENC_REQ -> subsequent packets are encrypted
+              c.enc_started = true;
+              c.enc_state = EncState::Encrypted;
+              pkt.enc_state = EncState::Encrypted;
+            } else if (op <= 0x2F) {
+              pkt.enc_state = EncState::Plaintext;
+              if (c.enc_state == EncState::Unknown) c.enc_state = EncState::Plaintext;
+            } else if (plen >= 5) {
+              pkt.enc_state = EncState::Encrypted;
+              c.enc_state = EncState::Encrypted;
+            }
+          } else if (c.enc_started) {
+            pkt.enc_state = EncState::Encrypted;
+            c.enc_state = EncState::Encrypted;
+          } else if (llid == 2) {
+            if (looks_like_ble_l2cap_plaintext(pay, plen)) {
+              pkt.enc_state = EncState::Plaintext;
+              if (c.enc_state == EncState::Unknown) c.enc_state = EncState::Plaintext;
+            } else if (plen >= 5) {
+              pkt.enc_state = EncState::Encrypted;
+              c.enc_state = EncState::Encrypted;
+            }
+          } else if (llid == 1 && plen > 0) {
+            pkt.enc_state = (c.enc_state == EncState::Encrypted) ? EncState::Encrypted : EncState::Plaintext;
+          }
+          if (pkt.enc_state == EncState::Encrypted) {
+            pkt.raw_cipher.assign(pay, pay + plen);
+          }
+        }
       }
+      char sbuf[112];
+      std::snprintf(sbuf, sizeof(sbuf), "%s len=%u%s%s", pkt.type_name.c_str(), plen,
+                    (pkt.enc_state == EncState::Encrypted) ? " [Enc]" : "",
+                    p.crc_ok ? "" : " [CRC ERR]");
+      pkt.summary = sbuf;
     }
 
     if (cb_) cb_(std::move(pkt));
@@ -892,6 +999,9 @@ class ProtocolLayerImpl : public ProtocolLayer {
     if (decoded) {
       pkt.clk6 = decoded->clk6;
       pkt.lt_addr = decoded->lt_addr;
+      pkt.llid = decoded->llid;
+      pkt.bt_hdr18 = decoded->hdr18;
+      pkt.bt_hec_ok = decoded->hec_ok;
       pkt.type_name = decoded->pkt_name;
       pkt.crc_ok = decoded->crc_checked ? decoded->crc_ok : decoded->hec_ok;
       pkt.status = decoded->crc_checked ? (decoded->crc_ok ? PktStatus::Ok : PktStatus::CrcError)
@@ -901,12 +1011,67 @@ class ProtocolLayerImpl : public ProtocolLayer {
       pkt.bytes.push_back(uint8_t((decoded->hdr18 >> 16) & 0x03));
       pkt.bytes.insert(pkt.bytes.end(), decoded->bb_payload.begin(), decoded->bb_payload.end());
 
+      // Auto-detect plaintext vs encrypted Classic BR/EDR link state
+      bool payload_plaintext = false;
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto pit = piconets_.find(lap);
+        PiconetState* pst = (pit != piconets_.end()) ? &pit->second : nullptr;
+        if (!decoded->is_acl || decoded->pay_len == 0 || decoded->fhs) {
+          pkt.enc_state = EncState::Plaintext;
+          payload_plaintext = true;
+        } else if (decoded->crc_checked && decoded->crc_ok) {
+          if (pst) pst->crc_fail_streak = 0;
+          bool enc_now = (pst && pst->enc_started);
+          if (decoded->llid == 3 && !decoded->payload.empty()) {
+            uint8_t lmp_op = static_cast<uint8_t>(decoded->payload[0] >> 1);
+            if (lmp_op == 17 && pst) {
+              // LMP_start_encryption_req: next ACL/LMP packets will be encrypted
+              pst->enc_started = true;
+              pst->enc_state = EncState::Encrypted;
+            }
+            if (!enc_now) {
+              pkt.enc_state = EncState::Plaintext;
+              payload_plaintext = true;
+              if (pst && pst->enc_state == EncState::Unknown) pst->enc_state = EncState::Plaintext;
+            } else {
+              pkt.enc_state = EncState::Encrypted;
+              pkt.raw_cipher = decoded->payload;
+            }
+          } else if (decoded->llid == 2 && !enc_now &&
+                     looks_like_bredr_l2cap_plaintext(decoded->payload.data(), decoded->payload.size())) {
+            pkt.enc_state = EncState::Plaintext;
+            payload_plaintext = true;
+            if (pst && pst->enc_state == EncState::Unknown) pst->enc_state = EncState::Plaintext;
+          } else if (!enc_now && (decoded->llid == 1 || decoded->llid == 2)) {
+            pkt.enc_state = EncState::Plaintext;
+            payload_plaintext = true;
+            if (pst && pst->enc_state == EncState::Unknown) pst->enc_state = EncState::Plaintext;
+          } else {
+            pkt.enc_state = EncState::Encrypted;
+            pkt.raw_cipher = decoded->payload;
+            if (pst) pst->enc_state = EncState::Encrypted;
+          }
+        } else if (decoded->crc_checked && !decoded->crc_ok && decoded->hec_ok && !decoded->payload.empty()) {
+          // HEC valid + CRC fail on ACL payload is the signature of E0-encrypted payload
+          pkt.raw_cipher = decoded->payload;
+          if (pst) {
+            pst->crc_fail_streak++;
+            if (pst->enc_started || pst->crc_fail_streak >= 3) {
+              pkt.enc_state = EncState::Encrypted;
+              pst->enc_state = EncState::Encrypted;
+            }
+          }
+        }
+      }
+
       char sbuf[128];
       if (decoded->fhs) {
         std::snprintf(sbuf, sizeof(sbuf), "FHS %s LT=%u", decoded->fhs->bd_addr.c_str(), decoded->fhs->lt_addr);
       } else if (decoded->crc_checked) {
-        std::snprintf(sbuf, sizeof(sbuf), "%s LT=%u len=%d%s",
+        std::snprintf(sbuf, sizeof(sbuf), "%s LT=%u len=%d%s%s",
                       decoded->pkt_name, decoded->lt_addr, decoded->pay_len,
+                      (pkt.enc_state == EncState::Encrypted) ? " [Enc]" : "",
                       decoded->crc_ok ? "" : " [CRC ERR]");
       } else {
         std::snprintf(sbuf, sizeof(sbuf), "%s LT=%u", decoded->pkt_name, decoded->lt_addr);
@@ -914,7 +1079,8 @@ class ProtocolLayerImpl : public ProtocolLayer {
       pkt.summary = sbuf;
       pkt.pcap_data = build_dlt255(p.rf_ch, p.rssi_dbm, p.phy, lap, decoded->uap, decoded->hdr18,
                                    true, decoded->hec_ok, decoded->crc_checked, decoded->crc_ok,
-                                   decoded->is_acl, decoded->fec_corrected, decoded->bb_payload);
+                                   decoded->is_acl, decoded->fec_corrected, decoded->bb_payload,
+                                   payload_plaintext, false);
     } else {
       pkt.type_name = (p.phy == Phy::EDR3M) ? "EDR3?" : ((p.phy == Phy::EDR2M) ? "EDR2?" : "BR?");
       pkt.status = PktStatus::Unknown;

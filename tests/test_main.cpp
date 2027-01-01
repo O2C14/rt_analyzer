@@ -6,6 +6,9 @@
 #include "proto/bt_crc_whiten.h"
 #include "proto/proto.h"
 #include "wireshark/ws_bridge.h"
+#include "proto/bt_crypto.h"
+#include "proto/key_store.h"
+#include "app/engine.h"
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -433,6 +436,204 @@ static void test_synthetic_mhdt6m() {
   }
 }
 
+
+void test_bt_crypto_aes_ccm() {
+  // 1. NIST FIPS-197 Appendix B AES-128 test vector
+  const uint8_t key[16] = {
+    0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c
+  };
+  const uint8_t pt[16] = {
+    0x32,0x43,0xf6,0xa8,0x88,0x5a,0x30,0x8d,0x31,0x31,0x98,0xa2,0xe0,0x37,0x07,0x34
+  };
+  const uint8_t exp_ct[16] = {
+    0x39,0x25,0x84,0x1d,0x02,0xdc,0x09,0xfb,0xdc,0x11,0x85,0x97,0x19,0x6a,0x0b,0x32
+  };
+  uint8_t ct[16] = {};
+  aes128_encrypt_block(key, pt, ct);
+  CHECK(std::memcmp(ct, exp_ct, 16) == 0, "FIPS-197 AES-128 block vector exact match");
+
+  // 2. BLE SK derivation + AES-CCM encrypt/decrypt + MIC tamper rejection
+  const uint8_t ltk[16] = {
+    0x4C,0x68,0x38,0x41,0x39,0xF5,0x74,0xD8,0x36,0xBC,0xF3,0x4E,0x9D,0xFB,0x01,0xBF
+  };
+  const uint8_t skd_ota[16] = {
+    0x13,0x02,0xF1,0xE0,0xDF,0xCE,0xBD,0xAC,0x79,0x68,0x57,0x46,0x35,0x24,0x13,0x02
+  };
+  const uint8_t iv_ota[8] = {0x24,0xAB,0xDC,0xBA,0xBE,0xBA,0xAF,0xDE};
+  auto sk = ble_derive_sk(ltk, skd_ota);
+  // L2CAP ATT Read Request: len=3, CID=0x0004, op=0x0A, handle=0x0003
+  const uint8_t att_pt[7] = {0x03, 0x00, 0x04, 0x00, 0x0A, 0x03, 0x00};
+  std::vector<uint8_t> enc;
+  CHECK(ble_ccm_encrypt(sk.data(), iv_ota, 5, true, 0x02, att_pt, sizeof(att_pt), enc),
+        "BLE CCM encrypt succeeded");
+  CHECK(enc.size() == sizeof(att_pt) + 4, "BLE CCM output has +4 byte MIC");
+  std::vector<uint8_t> dec;
+  CHECK(ble_ccm_decrypt(sk.data(), iv_ota, 5, true, 0x02, enc.data(), enc.size(), dec),
+        "BLE CCM decrypt + MIC verified");
+  CHECK(dec.size() == sizeof(att_pt) && std::memcmp(dec.data(), att_pt, sizeof(att_pt)) == 0,
+        "BLE CCM decrypted payload matches plaintext");
+  enc[0] ^= 0x01;  // tamper 1 bit
+  CHECK(!ble_ccm_decrypt(sk.data(), iv_ota, 5, true, 0x02, enc.data(), enc.size(), dec),
+        "BLE CCM rejects tampered ciphertext/MIC");
+
+  // 3. Classic BT E0 round-trip
+  const uint8_t kc[16] = {0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF,0x10,0x32,0x54,0x76,0x98,0xBA,0xDC,0xFE};
+  const uint8_t bd[6] = {0x8E, 0xB2, 0x43, 0x43, 0xBB, 0x00};
+  const uint8_t msg[8] = {0x04, 0x00, 0x01, 0x00, 0x0A, 0x01, 0x00, 0x00};
+  std::vector<uint8_t> e0_ct, e0_pt;
+  bredr_e0_crypt(kc, 16, bd, 0x12345u, msg, sizeof(msg), e0_ct);
+  CHECK(std::memcmp(e0_ct.data(), msg, sizeof(msg)) != 0, "E0 keystream encrypts payload");
+  bredr_e0_crypt(kc, 16, bd, 0x12345u, e0_ct.data(), e0_ct.size(), e0_pt);
+  CHECK(std::memcmp(e0_pt.data(), msg, sizeof(msg)) == 0, "E0 decrypt recovers original plaintext");
+  std::printf("[PASS] test_bt_crypto_aes_ccm\n");
+}
+
+void test_plaintext_dlt255_dissection() {
+  // Build a Classic BR/EDR 2-DH1 ACL packet carrying an L2CAP Signaling Echo Request:
+  // Payload header (2B): LLID=2 (L2CAP Start), FLOW=1, len=8 -> (8 << 3) | (1 << 2) | 2 = 0x0046
+  // L2CAP: len=4, CID=0x0001 (Signaling), Code=0x08 (Echo Req), ID=1, Len=0
+  std::vector<uint8_t> bb_pay = {0x46, 0x00, 0x04, 0x00, 0x01, 0x00, 0x08, 0x01, 0x00, 0x00};
+  uint8_t uap = 0x43;
+  auto cc = bt_compute_crc16(bb_pay.data(), bb_pay.size(), uap);
+  bb_pay.push_back(cc[0]);
+  bb_pay.push_back(cc[1]);
+
+  // 18-bit header: LT_ADDR=1, TYPE=4 (2-DH1), FLOW=1, ARQN=1, SEQN=0
+  uint16_t hdr10 = uint16_t(1u | (4u << 3) | (1u << 7) | (1u << 8));
+  uint8_t hec = bt_compute_hec(hdr10, uap);
+  uint32_t hdr18 = uint32_t(hdr10) | (uint32_t(hec) << 10);
+
+  Packet p;
+  p.id = 1;
+  p.kind = PktKind::BREDR;
+  p.phy = Phy::EDR2M;
+  p.rf_ch = 12;
+  p.rssi_dbm = -55.0f;
+  p.lap = 0x43B28E;
+  p.uap = uap;
+  p.crc_ok = true;
+  p.dlt = 255;
+  p.t_wall = 1700000000.0;
+  p.pcap_data = build_dlt255(12, -55.0f, Phy::EDR2M, p.lap, uap, hdr18,
+                             true, true, true, true, true, 0, bb_pay,
+                             /*payload_plaintext=*/true, false);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  WsResult got;
+  bool ready = false;
+  auto ws = make_wireshark_bridge([&](WsResult&& r) {
+    std::lock_guard<std::mutex> lk(mu);
+    got = std::move(r);
+    ready = true;
+    cv.notify_all();
+  });
+  WsConfig wcfg;
+  CHECK(ws->start(wcfg, nullptr), "WiresharkBridge started for DLT 255 plaintext test");
+  ws->submit(p);
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait_for(lk, std::chrono::seconds(5), [&] { return ready; });
+  }
+  ws->stop();
+  CHECK(ready, "DLT 255 plaintext packet dissected by tshark");
+  CHECK(got.protocol == "L2CAP" || got.protocol == "BTL2CAP",
+        "Plaintext DLT 255 flag 0x0008 dissects L2CAP instead of Encrypted Data");
+  std::printf("[PASS] test_plaintext_dlt255_dissection (proto=%s, info=%s)\n",
+              got.protocol.c_str(), got.info.c_str());
+}
+
+void test_key_store_and_retroactive_decrypt() {
+  // 1. KeyStore save & reload round-trip
+  const std::string kpath = "/tmp/rta_test_keys.json";
+  KeyStore ks;
+  KeyEntry ke;
+  ke.label = "UnitTestBLE";
+  ke.type = KeyType::BleSkIv;
+  ke.target = "0x50655DAB";
+  hex_to_bytes("112233445566778899AABBCCDDEEFF00", ke.key_bytes);
+  hex_to_bytes("24ABDCBABEBAAFDE", ke.iv_bytes);
+  ks.add_or_update(ke);
+  CHECK(ks.save_file(kpath), "KeyStore saved JSON file");
+
+  KeyStore ks2;
+  CHECK(ks2.load_file(kpath), "KeyStore reloaded JSON file");
+  auto ents = ks2.entries();
+  CHECK(ents.size() == 1 && ents[0].target == "0x50655DAB" && ents[0].key_bytes == ke.key_bytes,
+        "KeyStore round-trip preserved entry");
+
+  // 2. Retroactive BLE decryption + secondary Wireshark dissection
+  EngineConfig ecfg;
+  ecfg.enable_wireshark = true;
+  Engine eng(ecfg);
+
+  const uint32_t aa = 0x50655DABu;
+  // Plaintext ATT Read Request: L2CAP len=3, CID=0x0004 (ATT), op=0x0A, handle=0x0001
+  const uint8_t att_pt[7] = {0x03, 0x00, 0x04, 0x00, 0x0A, 0x01, 0x00};
+  std::vector<uint8_t> cipher_mic;
+  ble_ccm_encrypt(ke.key_bytes.data(), ke.iv_bytes.data(), 0, true, 0x02,
+                  att_pt, sizeof(att_pt), cipher_mic);
+
+  std::vector<uint8_t> enc_pdu;
+  enc_pdu.push_back(0x02);  // LLID=2 (L2CAP Start)
+  enc_pdu.push_back(uint8_t(cipher_mic.size()));
+  enc_pdu.insert(enc_pdu.end(), cipher_mic.begin(), cipher_mic.end());
+  auto crc = ble_crc24_bytes(enc_pdu.data(), enc_pdu.size(), 0x555555u);
+  enc_pdu.push_back(crc[0]);
+  enc_pdu.push_back(crc[1]);
+  enc_pdu.push_back(crc[2]);
+
+  Packet pkt;
+  pkt.kind = PktKind::LE;
+  pkt.phy = Phy::LE2M;
+  pkt.rf_ch = 10;
+  pkt.rssi_dbm = -50.0f;
+  pkt.aa = aa;
+  pkt.crc_ok = true;
+  pkt.status = PktStatus::Ok;
+  pkt.enc_state = EncState::Encrypted;
+  pkt.llid = 2;
+  pkt.type_name = "LL_DATA";
+  pkt.summary = "LL_DATA len=11 [Enc]";
+  pkt.raw_cipher = cipher_mic;
+  pkt.dlt = 256;
+  pkt.t_wall = 1700000001.0;
+  for (int i = 0; i < 4; ++i) pkt.bytes.push_back(uint8_t((aa >> (8 * i)) & 0xFFu));
+  pkt.bytes.insert(pkt.bytes.end(), enc_pdu.begin(), enc_pdu.end());
+  pkt.pcap_data = build_dlt256(10, -50.0f, Phy::LE2M, aa, 0, enc_pdu, true, true);
+
+  uint64_t id = eng.store().append(std::move(pkt));
+  auto rep = eng.apply_key_to_target(ke);
+  CHECK(rep.matched == 1 && rep.decrypted == 1, "Retroactive BLE decryption succeeded");
+
+  PacketEntry after;
+  CHECK(eng.store().get_by_id(id, after), "Decrypted packet present in store");
+  CHECK(after.pkt.enc_state == EncState::Decrypted, "Packet state updated to Decrypted");
+
+  // Verify secondary Wireshark dissection on the rebuilt decrypted DLT 256 frame
+  std::mutex mu;
+  std::condition_variable cv;
+  WsResult got;
+  bool ready = false;
+  auto ws = make_wireshark_bridge([&](WsResult&& r) {
+    std::lock_guard<std::mutex> lk(mu);
+    got = std::move(r);
+    ready = true;
+    cv.notify_all();
+  });
+  WsConfig wcfg;
+  CHECK(ws->start(wcfg, nullptr), "WiresharkBridge started for secondary BLE dissection");
+  ws->submit(after.pkt);
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait_for(lk, std::chrono::seconds(5), [&] { return ready; });
+  }
+  ws->stop();
+  CHECK(ready && got.protocol == "ATT", "Secondary Wireshark dissection recovered ATT from decrypted BLE packet");
+  std::printf("[PASS] test_key_store_and_retroactive_decrypt (proto=%s, info=%s)\n",
+              got.protocol.c_str(), got.info.c_str());
+}
+
 int main() {
   test_ble_crc24();
   test_classic_bch();
@@ -443,6 +644,9 @@ int main() {
   test_synthetic_mhdt6m();
   test_synthetic_mhdt8m();
   test_wireshark_bridge();
+  test_bt_crypto_aes_ccm();
+  test_plaintext_dlt255_dissection();
+  test_key_store_and_retroactive_decrypt();
   if (g_fails) {
     std::fprintf(stderr, "\n=== FAILED: %d checks ===\n", g_fails);
     return 1;
