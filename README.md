@@ -40,4 +40,7 @@ cmake --build build -j$(nproc)
   - Generates the ideal `BT=0.5` GFSK instantaneous-frequency template for the 64-bit Classic Sync Word, refines sample-level timing via zero-mean continuous-FM cross-correlation, and computes data-unbiased least-squares CFO and modulation amplitude across all `64 * sps` samples.
 - **Wideband mHDT (4M / 6M / 8M) Capture & Real-Time Demodulation (`src/dsp/burst_detector.cpp`, `src/dsp/demod_mhdt.cpp`)**:
   - Wideband burst detector classifies 20 MHz Wi-Fi OFDM (`>= 12` contiguous 1 MHz bins) for rejection while collapsing 4–11 MHz wideband Bluetooth mHDT bursts to a single sticky center bin (`bw_bins`), preventing mid-burst channel splitting.
-  - Real-time 20 MSps 21-tap RRC (`sps=5`, `alpha=0.4`) 4.000 Msps pi/4-DQPSK (8 Mbps) demodulator with 4th-power timing/CFO recovery, 4-quadrant cyclic Sync pull-in (`±2 MHz`), CFO-invariant 8 us CW preamble verification, 18-symbol all-zero trailer boundary detection, RMS EVM %, constellation/FM diagnostics, DLT 255 PCAPNG/Wireshark export, and Ellisys-style magenta UI visualization.
+  - Multi-rate real-time mHDT demodulator (`src/dsp/demod_mhdt.cpp`) reusing a shared 21-tap `sps=5` (`alpha=0.4`) RRC matched filter across 20 MSps (`4.000 Msps`) and 10 MSps (`2.000 Msps`):
+    - **mHDT 8M (8 Mbps)**: 4.000 Msps pi/4-DQPSK, 8 us CW preamble, 11-symbol 4 Msps EDR Sync (`±2 MHz` 4-quadrant pull-in), 18-symbol all-zero trailer.
+    - **mHDT 4M (4 Mbps)**: 2.000 Msps pi/4-DQPSK, 10 us CW preamble, 11-symbol 2 Msps EDR Sync (`±1 MHz` 4-quadrant pull-in), 10-symbol all-zero trailer.
+    - **mHDT 6M (6 Mbps)**: 2.000 Msps 8DPSK (3 bits/symbol), CW preamble, 11-symbol 2 Msps EDR Sync (`±1 MHz` 8-sector pull-in), 8-cluster constellation & RMS EVM %.
