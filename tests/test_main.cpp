@@ -721,6 +721,92 @@ void test_bredr_sc_crypto() {
   std::printf("[PASS] test_bredr_sc_crypto\n");
 }
 
+
+void test_dm1_fec23_whitening_order() {
+  // Build a DM1 packet carrying plaintext LMP_au_rand (opcode=11, 17B payload)
+  // BT Core Spec Vol 2 Part B §7.2 TX chain: CRC-16 -> Whiten(clk6, off=18) -> FEC 2/3
+  const uint32_t lap = 0xE2BB6Au;
+  const uint8_t  uap = 0x37u;
+  const int      clk6 = 21;
+
+  // 1-byte DM1 payload header: LLID=3 (LMP), FLOW=1, len=17 -> (17 << 3) | (1 << 2) | 3 = 0x8F
+  std::vector<uint8_t> bb_pay;
+  bb_pay.push_back(0x8Fu);
+  bb_pay.push_back(uint8_t(11u << 1));  // LMP_au_rand (opcode 11, TID 0)
+  for (int i = 0; i < 16; ++i) bb_pay.push_back(uint8_t(0x10 + i));
+  auto cc = bt_compute_crc16(bb_pay.data(), bb_pay.size(), uap);
+  bb_pay.push_back(cc[0]);
+  bb_pay.push_back(cc[1]);
+
+  // Whiten payload at bit offset 18, THEN FEC 2/3 encode
+  auto wh_pay = bt_dewhiten_payload(bb_pay.data(), bb_pay.size(), clk6, 18);
+  auto ota_pay = bt_encode_fec23(wh_pay.data(), wh_pay.size());
+
+  // 18-bit header: LT_ADDR=1, TYPE=3 (DM1), FLOW=1, ARQN=1, SEQN=0
+  uint16_t hdr10 = uint16_t(1u | (3u << 3) | (1u << 7) | (1u << 8));
+  uint8_t hec = bt_compute_hec(hdr10, uap);
+  uint32_t hdr18_plain = uint32_t(hdr10) | (uint32_t(hec) << 10);
+  uint32_t hdr18_wh = bt_dewhiten_hdr18(hdr18_plain, clk6);
+
+  // Build PhyPacket raw_bits: 4 trailer + 54 FEC1/3 header + OTA payload bits
+  PhyPacket pp;
+  pp.phy = Phy::BR1M;
+  pp.t_start = 40000;
+  pp.t_end = 55000;
+  pp.rf_ch = 25;
+  pp.rssi_dbm = -45.0f;
+  pp.lap = lap;
+  pp.has_trailer = true;
+  for (int i = 0; i < 4; ++i) pp.raw_bits.push_back(0);
+  for (int i = 0; i < 18; ++i) {
+    uint8_t b = uint8_t((hdr18_wh >> i) & 1u);
+    pp.raw_bits.push_back(b);
+    pp.raw_bits.push_back(b);
+    pp.raw_bits.push_back(b);
+  }
+  for (uint8_t byte : ota_pay) {
+    for (int b = 0; b < 8; ++b) pp.raw_bits.push_back((byte >> b) & 1u);
+  }
+
+  Packet emitted;
+  bool got_pkt = false;
+  auto proto = make_protocol_layer([&](Packet&& p) {
+    emitted = std::move(p);
+    got_pkt = true;
+  });
+  proto->set_time_base(40e6, 1700000000.0);
+  proto->add_bredr_lap(lap, uap);
+  proto->push(std::move(pp));
+
+  CHECK(got_pkt, "DM1 LMP_au_rand emitted by ProtocolLayer");
+  CHECK(emitted.crc_ok, "DM1 FEC 2/3 -> Dewhiten passed CRC-16 with 0 errors");
+  CHECK(emitted.enc_state == EncState::Plaintext, "DM1 LMP_au_rand detected as Plaintext");
+
+  // Verify Wireshark dissects it as LMP!
+  std::mutex mu;
+  std::condition_variable cv;
+  WsResult ws_res;
+  bool ws_ready = false;
+  auto ws = make_wireshark_bridge([&](WsResult&& r) {
+    std::lock_guard<std::mutex> lk(mu);
+    ws_res = std::move(r);
+    ws_ready = true;
+    cv.notify_all();
+  });
+  WsConfig wcfg;
+  CHECK(ws->start(wcfg, nullptr), "WiresharkBridge started for DM1 LMP test");
+  emitted.id = 1;
+  ws->submit(emitted);
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait_for(lk, std::chrono::seconds(5), [&] { return ws_ready; });
+  }
+  ws->stop();
+  CHECK(ws_ready && ws_res.protocol == "LMP", "tshark dissected DM1 FEC 2/3 frame as LMP");
+  std::printf("[PASS] test_dm1_fec23_whitening_order (proto=%s, info=%s)\n",
+              ws_res.protocol.c_str(), ws_res.info.c_str());
+}
+
 int main() {
   test_ble_crc24();
   test_classic_bch();
@@ -736,6 +822,7 @@ int main() {
   test_key_store_and_retroactive_decrypt();
   test_synthetic_qhs();
   test_bredr_sc_crypto();
+  test_dm1_fec23_whitening_order();
   if (g_fails) {
     std::fprintf(stderr, "\n=== FAILED: %d checks ===\n", g_fails);
     return 1;

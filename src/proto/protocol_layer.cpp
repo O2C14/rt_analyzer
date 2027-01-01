@@ -238,7 +238,14 @@ std::optional<BrDecoded> try_decode_classic(uint32_t hdr18_raw, const std::vecto
 
   if (pay_raw.empty() || ptype == 0x0 || ptype == 0x1) return d;
 
-  auto dewh = bt_dewhiten_payload(pay_raw.data(), pay_raw.size(), clk6, 18);
+  std::vector<uint8_t> dewh;
+  if (!is_edr && ti.br_fec23) {
+    // BT Core Spec Vol 2 Part B §7.2: TX does Whitening -> FEC 2/3, so RX MUST do FEC 2/3 -> Dewhiten!
+    auto fec_dec = bt_decode_fec23(pay_raw.data(), pay_raw.size(), d.fec_corrected);
+    dewh = bt_dewhiten_payload(fec_dec.data(), fec_dec.size(), clk6, 18);
+  } else {
+    dewh = bt_dewhiten_payload(pay_raw.data(), pay_raw.size(), clk6, 18);
+  }
   if (is_edr) {
     if ((ptype == 0x4 || ptype == 0x8 || ptype == 0xA || ptype == 0xB || ptype == 0xE || ptype == 0xF) &&
         dewh.size() >= 4) {
@@ -261,9 +268,6 @@ std::optional<BrDecoded> try_decode_classic(uint32_t hdr18_raw, const std::vecto
       d.bb_payload = std::move(dewh);
     }
   } else {
-    if (ti.br_fec23) {
-      dewh = bt_decode_fec23(dewh.data(), dewh.size(), d.fec_corrected);
-    }
     if (ptype == 0x2 && dewh.size() >= 20) {  // FHS
       auto cc = bt_compute_crc16(dewh.data(), 18, uap);
       d.crc_checked = true;
