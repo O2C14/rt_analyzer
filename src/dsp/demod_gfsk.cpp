@@ -559,6 +559,88 @@ void demod_ble_burst(const std::vector<std::complex<float>>& bb, int rf_ch, int 
 // ---------------------------------------------------------------------------
 // Classic BR Sync Word Finder (Known LAPs + Blind BCH(64,30) Hunter)
 // ---------------------------------------------------------------------------
+void refine_classic_ac_sync_cfo(const std::vector<float>& fm, int s_sw0, uint64_t sw64, int sps,
+                                int& best_s_sw0, float& cfo_rad, float& fm_amp) {
+  best_s_sw0 = s_sw0;
+  const int L = 64 * sps;
+  if (sps <= 0 || s_sw0 < 0 || s_sw0 + L > int(fm.size())) return;
+
+  // Precomputed Gaussian pulse (BT=0.5, span=3 symbols) at sps=8 (or computed on demand)
+  static const std::array<float, 25> kGauss8 = [] {
+    std::array<float, 25> g{};
+    const double bt = 0.5;
+    const double sigma = std::sqrt(std::log(2.0)) / (2.0 * M_PI * bt);
+    double sum = 0.0;
+    for (int i = 0; i < 25; ++i) {
+      double t = (double(i) - 12.0) / 8.0;
+      double v = std::exp(-0.5 * (t / sigma) * (t / sigma));
+      g[size_t(i)] = float(v);
+      sum += v;
+    }
+    for (auto& x : g) x = float(double(x) / sum);
+    return g;
+  }();
+
+  // Build ideal zero-CFO BT=0.5 GFSK FM template a[0..L-1] (unit amplitude +-1 before h*pi/sps)
+  std::vector<float> a(size_t(L), 0.0f);
+  const int half = 12;
+  for (int k = 0; k < L; ++k) {
+    float acc = 0.0f;
+    for (int j = -half; j <= half; ++j) {
+      int idx = k + j;
+      int bit_i = idx / sps;
+      float bit_v = 0.0f;
+      if (bit_i >= 0 && bit_i < 64) {
+        bit_v = ((sw64 >> bit_i) & 1ULL) ? 1.0f : -1.0f;
+      }
+      acc += bit_v * kGauss8[size_t(j + half)];
+    }
+    a[size_t(k)] = acc;
+  }
+
+  double mean_a = 0.0;
+  for (float v : a) mean_a += v;
+  mean_a /= double(L);
+  double var_a = 0.0;
+  for (float v : a) {
+    double da = double(v) - mean_a;
+    var_a += da * da;
+  }
+  if (var_a < 1e-6) return;
+
+  // Fine continuous-FM matched-filter lag search [-4..+4] samples (CFO-invariant via zero-mean a)
+  int lag_lo = std::max(-4, -s_sw0);
+  int lag_hi = std::min(4, int(fm.size()) - L - s_sw0);
+  double best_corr = -1e30;
+  int best_lag = 0;
+  for (int lag = lag_lo; lag <= lag_hi; ++lag) {
+    const float* b = fm.data() + (s_sw0 + lag);
+    double corr = 0.0;
+    for (int k = 0; k < L; ++k) {
+      corr += double(b[k]) * (double(a[size_t(k)]) - mean_a);
+    }
+    if (corr > best_corr) {
+      best_corr = corr;
+      best_lag = lag;
+    }
+  }
+  best_s_sw0 = s_sw0 + best_lag;
+
+  // Exact data-unbiased least-squares fit: fm[k] ≈ scale * a[k] + cfo_rad
+  const float* b = fm.data() + best_s_sw0;
+  double mean_b = 0.0;
+  for (int k = 0; k < L; ++k) mean_b += double(b[k]);
+  mean_b /= double(L);
+
+  double cov_ab = 0.0;
+  for (int k = 0; k < L; ++k) {
+    cov_ab += (double(a[size_t(k)]) - mean_a) * (double(b[k]) - mean_b);
+  }
+  double scale = std::clamp(cov_ab / var_a, 0.04, 0.60);
+  cfo_rad = float(mean_b - scale * mean_a);
+  fm_amp = float(scale);
+}
+
 void find_classic_sync_hits(const std::vector<std::complex<float>>& bb8,
                             const std::vector<float>& fm, const std::vector<float>& pwr,
                             const KnownTargets& targets, const DemodConfig& cfg,
@@ -677,28 +759,21 @@ void find_classic_sync_hits(const std::vector<std::complex<float>>& bb8,
     }
     if (rh.s_sw0 + 122 * sps >= int(fm.size())) continue;
 
-    // Refined balanced CFO & amplitude over all 64 Sync Word bits
-    double s1 = 0.0, s0 = 0.0;
-    int c1 = 0, c0 = 0;
-    for (int k = 0; k < 64; ++k) {
-      float v = fm[size_t(rh.s_sw0 + k * sps)];
-      if ((rh.sw64 >> k) & 1ULL) { s1 += v; ++c1; }
-      else                       { s0 += v; ++c0; }
-    }
-    float pm = c1 ? float(s1 / c1) : rough_cfo + 0.12f;
-    float nm = c0 ? float(s0 / c0) : rough_cfo - 0.12f;
-    float cfo_r = 0.5f * (pm + nm);
-    float amp_r = std::max(0.04f, 0.5f * (pm - nm));
+    // Refined timing + data-unbiased CFO via continuous-FM matched filter (BT=0.5 GFSK template)
+    int ref_s_sw0 = rh.s_sw0;
+    float cfo_r = rough_cfo;
+    float amp_r = 0.12f;
+    refine_classic_ac_sync_cfo(fm, rh.s_sw0, rh.sw64, sps, ref_s_sw0, cfo_r, amp_r);
 
     double psum = 0.0;
     int pcnt = 0;
-    for (int k = rh.s_sw0; k < std::min(int(pwr.size()), rh.s_sw0 + 122 * sps); ++k) {
+    for (int k = ref_s_sw0; k < std::min(int(pwr.size()), ref_s_sw0 + 122 * sps); ++k) {
       psum += pwr[size_t(k)];
       ++pcnt;
     }
 
     ClassicSyncHit ch;
-    ch.s_sw0 = rh.s_sw0;
+    ch.s_sw0 = ref_s_sw0;
     ch.lap = rh.lap;
     ch.sw64 = rh.sw64;
     ch.sw_err = uint8_t(rh.err);

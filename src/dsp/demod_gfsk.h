@@ -49,6 +49,11 @@ struct ClassicSyncHit {
   float    sig_pwr = 0.0f;
 };
 
+// MATLAB-style continuous-FM matched-filter Access Code timing & data-unbiased CFO refinement
+// (ideal BT=0.5 GFSK FM template xcorr + least-squares CFO/amplitude fit over all 64*sps samples)
+void refine_classic_ac_sync_cfo(const std::vector<float>& fm, int s_sw0, uint64_t sw64, int sps,
+                                int& best_s_sw0, float& cfo_rad, float& fm_amp);
+
 // Find all known + blind Classic BR Sync Words in 8 MSps baseband
 void find_classic_sync_hits(const std::vector<std::complex<float>>& bb8,
                             const std::vector<float>& fm, const std::vector<float>& pwr,
