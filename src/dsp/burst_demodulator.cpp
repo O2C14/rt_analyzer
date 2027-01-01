@@ -2,6 +2,7 @@
 #include "dsp/demod_gfsk.h"
 #include "dsp/demod_edr.h"
 #include "dsp/demod_mhdt.h"
+#include "dsp/demod_qhs.h"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -14,24 +15,77 @@ class BurstDemodulatorImpl : public BurstDemodulator {
  public:
   explicit BurstDemodulatorImpl(const DemodConfig& cfg) : cfg_(cfg) {}
 
-  void process(const BurstJob& job, const std::complex<float>* iq40, size_t n,
+  void process(const BurstJob& job, const std::complex<float>* iq_in, size_t n_in,
                const KnownTargets& targets, std::vector<PhyPacket>& out) override {
-    if (n < 400) return;
+    if (n_in < 400) return;
 
     const int rf_ch = (job.lo_mhz + job.off_mhz) - 2402;
     if (rf_ch < 0 || rf_ch > 78) return;
+    const bool is_80m = (cfg_.fs_hz > 60e6);
     int rf_ch_alias = -1;
-    if (rf_ch + 40 <= 78)      rf_ch_alias = rf_ch + 40;
-    else if (rf_ch - 40 >= 0)  rf_ch_alias = rf_ch - 40;
+    if (!is_80m) {
+      if (rf_ch + 40 <= 78)      rf_ch_alias = rf_ch + 40;
+      else if (rf_ch - 40 >= 0)  rf_ch_alias = rf_ch - 40;
+    }
+
+    // If captured at 80 MSps, shift burst to DC and 2x-decimate with a flat 10 MHz LPF -> 40 MSps
+    const std::complex<float>* iq40 = iq_in;
+    size_t n = n_in;
+    float eff_off_mhz = float(job.off_mhz);
+    double eff_fs = cfg_.fs_hz;
+    const int64_t t_scale = is_80m ? 2 : 1;
+
+    if (is_80m) {
+      // 15-tap Hann-windowed sinc LPF (fc = 10 MHz @ 80 MSps -> flat <0.05 dB over +/-4 MHz)
+      static constexpr int kTaps = 15;
+      static constexpr int kHalf = 7;
+      static const float kLpf[kTaps] = {
+        0.000000f, -0.003084f, -0.014518f, 0.000000f, 0.057428f, 0.145689f, 0.224485f,
+        0.250000f,
+        0.224485f, 0.145689f, 0.057428f, 0.000000f, -0.014518f, -0.003084f, 0.000000f
+      };
+      // Shift to DC at 80 MSps
+      shifted80_.resize(n_in);
+      const double w = -2.0 * M_PI * (double(job.off_mhz) * 1e6) / cfg_.fs_hz;
+      const std::complex<float> step(float(std::cos(w)), float(std::sin(w)));
+      std::complex<float> osc(1.0f, 0.0f);
+      for (size_t i = 0; i < n_in; ++i) {
+        shifted80_[i] = iq_in[i] * osc;
+        osc *= step;
+        if ((i & 255u) == 255u) {
+          float mag = std::sqrt(osc.real() * osc.real() + osc.imag() * osc.imag());
+          if (mag > 0.f) osc /= mag;
+        }
+      }
+      size_t n40 = n_in / 2;
+      iq40_decim_.resize(n40);
+      for (size_t k = 0; k < n40; ++k) {
+        int c = int(k * 2);
+        float sr = 0.0f, si = 0.0f;
+        for (int t = -kHalf; t <= kHalf; ++t) {
+          int idx = c + t;
+          if (idx >= 0 && idx < int(n_in)) {
+            float h = kLpf[t + kHalf];
+            sr += shifted80_[size_t(idx)].real() * h;
+            si += shifted80_[size_t(idx)].imag() * h;
+          }
+        }
+        iq40_decim_[k] = {sr, si};
+      }
+      iq40 = iq40_decim_.data();
+      n = n40;
+      eff_off_mhz = 0.0f;
+      eff_fs = cfg_.fs_hz * 0.5;
+    }
 
     // 1. Downconvert 40 -> 8 MSps (narrow 1M LPF)
-    downconvert_40_to_8(iq40, n, float(job.off_mhz), /*wide_2m=*/false, cfg_.fs_hz, bb8_);
+    downconvert_40_to_8(iq40, n, eff_off_mhz, /*wide_2m=*/false, eff_fs, bb8_);
     if (bb8_.size() < 400) return;
 
     bool have_wide = false;
     auto ensure_wide = [&]() {
       if (!have_wide) {
-        downconvert_40_to_8(iq40, n, float(job.off_mhz), /*wide_2m=*/true, cfg_.fs_hz, bb8_wide_);
+        downconvert_40_to_8(iq40, n, eff_off_mhz, /*wide_2m=*/true, eff_fs, bb8_wide_);
         have_wide = true;
       }
     };
@@ -86,14 +140,14 @@ class BurstDemodulatorImpl : public BurstDemodulator {
     if (sync_hits_.empty()) {
       // 4. Wideband mHDT (4 Msps pi/4-DQPSK = 8 Mbps) path when BLE & BR/EDR did not claim this burst
       if (job.bw_bins >= 2 && job.peak_snr_db >= 14.0f && n >= size_t(80 * 40) && n <= size_t(2500 * 40)) {
-        auto mhdt = demod_mhdt_burst(iq40, n, float(job.off_mhz), cfg_.fs_hz, cfg_.keep_diag, job.bw_bins);
+        auto mhdt = demod_mhdt_burst(iq40, n, eff_off_mhz, eff_fs, cfg_.keep_diag, job.bw_bins);
         if (mhdt) {
           if (out.size() > start_out) out.resize(start_out);  // drop any unconfirmed blind BLE guess
           PhyPacket pp;
           pp.burst_id = job.id;
           pp.phy = mhdt->phy;
-          pp.t_start = job.s0 + mhdt->s_start_40;
-          pp.t_end = job.s0 + mhdt->s_end_40;
+          pp.t_start = job.s0 + mhdt->s_start_40 * t_scale;
+          pp.t_end = job.s0 + mhdt->s_end_40 * t_scale;
           pp.rf_ch = rf_ch;
           pp.rf_ch_alias = rf_ch_alias;
           pp.snr_db = job.peak_snr_db;
@@ -104,6 +158,28 @@ class BurstDemodulatorImpl : public BurstDemodulator {
           pp.edr_sync_found = true;
           if (cfg_.keep_diag) pp.diag = std::make_shared<PhyDiag>(std::move(mhdt->diag));
           out.push_back(std::move(pp));
+        } else if (job.bw_bins >= 2 && job.bw_bins <= 5) {
+          // 5. Qualcomm QHS (QBHSL 2 Msps pi/4-DQPSK / 8DPSK) fallback
+          auto qhs = demod_qhs_burst(iq40, n, eff_off_mhz, eff_fs, cfg_.keep_diag, job.bw_bins);
+          if (qhs) {
+            if (out.size() > start_out) out.resize(start_out);
+            PhyPacket pp;
+            pp.burst_id = job.id;
+            pp.phy = qhs->phy;
+            pp.t_start = job.s0 + qhs->s_start_40 * t_scale;
+            pp.t_end = job.s0 + qhs->s_end_40 * t_scale;
+            pp.rf_ch = rf_ch;
+            pp.rf_ch_alias = rf_ch_alias;
+            pp.snr_db = job.peak_snr_db;
+            pp.rssi_dbm = -92.0f + job.peak_snr_db;
+            pp.cfo_hz = qhs->cfo_hz;
+            pp.evm_pct = qhs->evm_pct;
+            pp.crc_ok = qhs->crc_ok;
+            pp.edr_bits = std::move(qhs->bytes);
+            pp.edr_sync_found = true;
+            if (cfg_.keep_diag) pp.diag = std::make_shared<PhyDiag>(std::move(qhs->diag));
+            out.push_back(std::move(pp));
+          }
         }
       }
       return;
@@ -208,7 +284,7 @@ class BurstDemodulatorImpl : public BurstDemodulator {
 
  private:
   DemodConfig cfg_;
-  std::vector<std::complex<float>> bb8_, bb8_wide_, bb16_, rrc_;
+  std::vector<std::complex<float>> shifted80_, iq40_decim_, bb8_, bb8_wide_, bb16_, rrc_;
   std::vector<float> fm_, pwr_;
   std::vector<ClassicSyncHit> sync_hits_;
 };

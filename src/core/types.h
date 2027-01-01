@@ -17,12 +17,14 @@ enum class Phy : uint8_t {
   LE1M = 0, LE2M = 1, LECodedS2 = 2, LECodedS8 = 3,
   BR1M = 4, EDR2M = 5, EDR3M = 6,
   MHDT4M = 7, MHDT6M = 8, MHDT8M = 9,
+  QHS_P2 = 10, QHS_P3 = 11, QHS_P4 = 12, QHS_P5 = 13, QHS_P6 = 14,
   Unknown = 255
 };
 const char* phy_name(Phy p);
 inline bool phy_is_le(Phy p) { return p == Phy::LE1M || p == Phy::LE2M || p == Phy::LECodedS2 || p == Phy::LECodedS8; }
 inline bool phy_is_mhdt(Phy p) { return p == Phy::MHDT4M || p == Phy::MHDT6M || p == Phy::MHDT8M; }
-inline bool phy_is_bredr(Phy p) { return p == Phy::BR1M || p == Phy::EDR2M || p == Phy::EDR3M || phy_is_mhdt(p); }
+inline bool phy_is_qhs(Phy p) { return p == Phy::QHS_P2 || p == Phy::QHS_P3 || p == Phy::QHS_P4 || p == Phy::QHS_P5 || p == Phy::QHS_P6; }
+inline bool phy_is_bredr(Phy p) { return p == Phy::BR1M || p == Phy::EDR2M || p == Phy::EDR3M || phy_is_mhdt(p) || phy_is_qhs(p); }
 
 // Capture constants (MT7927 WF0 path)
 constexpr double kDefaultFs = 40e6;      // 40 MSps complex
@@ -56,8 +58,8 @@ struct SpectrumRow {
   int64_t t_sample = 0;               // sample index of row end
   int     lo_mhz = 2442;
   int     nbins = 40;                 // FFT bins (1 MHz each), bin k -> offset (k<n/2 ? k : k-n) MHz
-  std::array<float, 64> pwr_db{};     // averaged power in dBFS per bin (first nbins valid), FFT-shifted order: index 0 == -n/2 MHz
-  std::array<float, 64> peak_db{};
+  std::array<float, 96> pwr_db{};     // averaged power in dBFS per bin (first nbins valid), FFT-shifted order: index 0 == -n/2 MHz
+  std::array<float, 96> peak_db{};
 };
 
 // ----------------------------------------------------------------------------------------------

@@ -24,7 +24,7 @@ struct SnapResult {
 };
 
 SnapResult find_packet_edge_snap(const std::vector<PacketEntry>& pkts, const UiState& st,
-                                 double t_cursor, float plot_x0, float plot_w, float px_thresh) {
+                                 double fs_hz, double t_cursor, float plot_x0, float plot_w, float px_thresh) {
   SnapResult res;
   res.t_sec = t_cursor;
   if (!st.snap_edges || st.tm_span <= 0.0) return res;
@@ -35,15 +35,15 @@ SnapResult find_packet_edge_snap(const std::vector<PacketEntry>& pkts, const UiS
   double t_lo = st.tm_t0 - 0.005;
   double t_hi = st.tm_t0 + st.tm_span + 0.005;
   auto it = std::lower_bound(pkts.begin(), pkts.end(), t_lo,
-                             [](const PacketEntry& e, double v) {
-                               return samples_to_us(e.pkt.t_start) * 1e-6 < v;
+                             [&](const PacketEntry& e, double v) {
+                               return samples_to_us(e.pkt.t_start, fs_hz) * 1e-6 < v;
                              });
   for (; it != pkts.end(); ++it) {
     const auto& p = it->pkt;
-    double ts = samples_to_us(p.t_start) * 1e-6;
+    double ts = samples_to_us(p.t_start, fs_hz) * 1e-6;
     if (ts > t_hi) break;
     if (!packet_visible_global(p, st)) continue;
-    double te = samples_to_us(p.t_end) * 1e-6;
+    double te = samples_to_us(p.t_end, fs_hz) * 1e-6;
 
     double d0 = std::abs(ts - t_cursor);
     if (d0 < best_dt) {
@@ -184,7 +184,7 @@ void draw_rf_timing_window(Engine& eng, UiState& st) {
       if (ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
           st.dragging_anchor_idx < static_cast<int>(st.anchors.size())) {
         double t_cur = st.tm_t0 + std::max(0.0, std::min(1.0, double(mpos.x - plot_x0) / double(plot_w))) * st.tm_span;
-        auto snap = find_packet_edge_snap(pkts, st, t_cur, plot_x0, plot_w, 10.0f);
+        auto snap = find_packet_edge_snap(pkts, st, eng.store().fs_hz(), t_cur, plot_x0, plot_w, 10.0f);
         auto& a = st.anchors[size_t(st.dragging_anchor_idx)];
         a.t_sec = snap.t_sec;
         a.snapped = snap.snapped;
@@ -243,8 +243,8 @@ void draw_rf_timing_window(Engine& eng, UiState& st) {
     double t_lo = st.tm_t0 - 0.004;
     double t_hi = st.tm_t0 + st.tm_span;
     auto it = std::lower_bound(pkts.begin(), pkts.end(), t_lo,
-                               [](const PacketEntry& e, double v) {
-                                 return samples_to_us(e.pkt.t_start) * 1e-6 < v;
+                               [&](const PacketEntry& e, double v) {
+                                 return samples_to_us(e.pkt.t_start, eng.store().fs_hz()) * 1e-6 < v;
                                });
 
     bool alt_down = ImGui::GetIO().KeyAlt;
@@ -258,9 +258,9 @@ void draw_rf_timing_window(Engine& eng, UiState& st) {
 
     for (; it != pkts.end(); ++it) {
       const auto& p = it->pkt;
-      double ts = samples_to_us(p.t_start) * 1e-6;
+      double ts = samples_to_us(p.t_start, eng.store().fs_hz()) * 1e-6;
       if (ts > t_hi) break;
-      double te = samples_to_us(p.t_end) * 1e-6;
+      double te = samples_to_us(p.t_end, eng.store().fs_hz()) * 1e-6;
       if (te < st.tm_t0) continue;
       if (!packet_visible_global(p, st)) continue;
       if (p.rf_ch < 0 || p.rf_ch >= 79) continue;
@@ -310,7 +310,7 @@ void draw_rf_timing_window(Engine& eng, UiState& st) {
     // Add anchor on Alt+Click or +Anchor mode click
     if (clicked_left && adding_now && !clicked_pkt && mpos.x >= plot_x0 && mpos.x <= plot_x1) {
       double t_cur = st.tm_t0 + double(mpos.x - plot_x0) / double(plot_w) * st.tm_span;
-      auto snap = find_packet_edge_snap(pkts, st, t_cur, plot_x0, plot_w, 10.0f);
+      auto snap = find_packet_edge_snap(pkts, st, eng.store().fs_hz(), t_cur, plot_x0, plot_w, 10.0f);
       TimeAnchor a;
       a.id = st.next_anchor_id++;
       a.t_sec = snap.t_sec;
@@ -324,7 +324,7 @@ void draw_rf_timing_window(Engine& eng, UiState& st) {
     // Hover preview of packet-edge snap when in Add Anchor mode or Alt held
     if (hovered && adding_now && mpos.x >= plot_x0 && mpos.x <= plot_x1) {
       double t_cur = st.tm_t0 + double(mpos.x - plot_x0) / double(plot_w) * st.tm_span;
-      auto snap = find_packet_edge_snap(pkts, st, t_cur, plot_x0, plot_w, 10.0f);
+      auto snap = find_packet_edge_snap(pkts, st, eng.store().fs_hz(), t_cur, plot_x0, plot_w, 10.0f);
       ImU32 pcol = snap.snapped ? IM_COL32(80, 245, 255, 220) : IM_COL32(200, 210, 225, 130);
       dl->AddLine(ImVec2(snap.snap_x, plot_y0), ImVec2(snap.snap_x, plot_y1), pcol, 1.2f);
       if (snap.snapped) {
@@ -394,8 +394,8 @@ void draw_rf_timing_window(Engine& eng, UiState& st) {
 
     if (hover_pe) {
       const auto& p = hover_pe->pkt;
-      std::string ts_str = format_time(samples_to_us(p.t_start) * 1e-6, st.time_unit);
-      std::string dur_str = format_delta_time(samples_to_us(p.t_end - p.t_start) * 1e-6, st.time_unit);
+      std::string ts_str = format_time(samples_to_us(p.t_start, eng.store().fs_hz()) * 1e-6, st.time_unit);
+      std::string dur_str = format_delta_time(samples_to_us(p.t_end - p.t_start, eng.store().fs_hz()) * 1e-6, st.time_unit);
       ImGui::BeginTooltip();
       ImGui::Text("#%llu  %s  Ch %d (%d MHz)  RSSI %.1f dBm",
                   (unsigned long long)p.id, phy_name(p.phy), p.rf_ch, 2402 + p.rf_ch, p.rssi_dbm);

@@ -67,8 +67,8 @@ void draw_top_toolbar(Engine& eng, UiState& st) {
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.52f, 0.30f, 1.0f));
       if (ImGui::Button("LIVE MT7927")) {
         std::string err;
-        if (!eng.start_live(st.sock_path, st.lo_mhz, 40, &err)) st.status_msg = "Live error: " + err;
-        else st.status_msg = "Streaming live 40 MSps from MT7927";
+        if (!eng.start_live(st.sock_path, st.lo_mhz, st.live_msps, &err)) st.status_msg = "Live error: " + err;
+        else st.status_msg = "Streaming live " + std::to_string(st.live_msps) + " MSps from MT7927";
       }
       ImGui::PopStyleColor();
     } else {
@@ -98,6 +98,13 @@ void draw_top_toolbar(Engine& eng, UiState& st) {
     int lo_idx = (st.lo_mhz == 2422) ? 1 : (st.lo_mhz == 2462 ? 2 : 0);
     if (ImGui::Combo("LO##lo", &lo_idx, lo_items, 3)) {
       st.lo_mhz = (lo_idx == 1) ? 2422 : (lo_idx == 2 ? 2462 : 2442);
+    }
+    ImGui::SameLine(0, 6);
+    ImGui::SetNextItemWidth(62);
+    const char* msps_items[] = {"40M", "80M"};
+    int m_idx = (st.live_msps == 80) ? 1 : 0;
+    if (ImGui::Combo("Fs##fs", &m_idx, msps_items, 2)) {
+      st.live_msps = (m_idx == 1) ? 80 : 40;
     }
 
     ImGui::SameLine(0, 8);

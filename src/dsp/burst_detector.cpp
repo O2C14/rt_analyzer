@@ -19,7 +19,7 @@ class BurstDetectorImpl : public BurstDetector {
       : cfg_(cfg), on_burst_(std::move(on_burst)), on_spec_(std::move(on_spec)) {
     nfft_ = int(std::lround(cfg_.fs_hz / 1e6));  // 40 @ 40 MSps
     if (nfft_ < 8) nfft_ = 40;
-    if (nfft_ > 64) nfft_ = 64;
+    if (nfft_ > 96) nfft_ = 96;
     avg_ffts_ = 10;                              // 10 us per row (400 samples @ 40 MSps)
     step_samps_ = nfft_ * avg_ffts_;
     rows_per_slice_ = 500;                       // 5 ms per FFTW batch
@@ -146,7 +146,8 @@ class BurstDetectorImpl : public BurstDetector {
     // Update watermark = min(next_pos, earliest open burst start - pad)
     int64_t pad_samps = int64_t(std::llround(cfg_.pad_us * cfg_.fs_hz / 1e6));
     int64_t wm = next_pos;
-    for (int s = 1; s < nfft_ - 1; ++s) {
+    int s_lo = (nfft_ >= 80) ? 0 : 1;
+      for (int s = s_lo; s < nfft_ - 1; ++s) {
       if (bins_[size_t(s)].active) {
         int64_t b0 = std::max<int64_t>(0, bins_[size_t(s)].start_samp - pad_samps);
         if (b0 < wm) wm = b0;

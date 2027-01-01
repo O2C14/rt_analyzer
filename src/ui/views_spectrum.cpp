@@ -42,7 +42,7 @@ void draw_spectrum_window(Engine& eng, UiState& st) {
     int n = cur.nbins;
     int half = n / 2;
     float xs[64], ys_avg[64], ys_pk[64], ys_hold[64];
-    std::array<float, 64> hold_db{};
+    std::array<float, 96> hold_db{};
     int h_nb = n, h_lo = cur.lo_mhz;
     eng.store().copy_peak_hold(hold_db, h_nb, h_lo);
 

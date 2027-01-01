@@ -3,6 +3,7 @@
 #include "core/types.h"
 #include "wireshark/ws_bridge.h"
 #include <array>
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include <shared_mutex>
@@ -28,6 +29,8 @@ class PacketStore {
   static constexpr size_t kMaxTputPoints   = 300;   // 5 min @ 1 Hz or 60 s @ 5 Hz
 
   void clear();
+  void set_fs_hz(double fs) { fs_hz_.store(fs > 1e6 ? fs : kDefaultFs, std::memory_order_relaxed); }
+  double fs_hz() const { return fs_hz_.load(std::memory_order_relaxed); }
 
   // Producer: append a new analysed packet (assigns pkt.id = 1..N if 0)
   uint64_t append(Packet&& p);
@@ -57,7 +60,7 @@ class PacketStore {
   void copy_spectrum(std::vector<SpectrumRow>& out, size_t max_rows = kMaxSpectrumRows) const;
   bool latest_spectrum(SpectrumRow& out) const;
   void reset_peak_hold();
-  void copy_peak_hold(std::array<float, 64>& out, int& nbins, int& lo_mhz) const;
+  void copy_peak_hold(std::array<float, 96>& out, int& nbins, int& lo_mhz) const;
 
   // Per-channel (0..78) packet counts & throughput history
   std::array<uint64_t, 79> channel_counts() const;
@@ -68,6 +71,7 @@ class PacketStore {
   bool export_csv(const std::string& path) const;
 
  private:
+  std::atomic<double> fs_hz_{kDefaultFs};
   mutable std::shared_mutex pkt_mtx_;
   std::vector<PacketEntry> pkts_;
   std::unordered_map<uint64_t, size_t> id_to_idx_;
@@ -82,7 +86,7 @@ class PacketStore {
 
   mutable std::mutex spec_mtx_;
   std::deque<SpectrumRow> spec_rows_;
-  std::array<float, 64> peak_hold_{};
+  std::array<float, 96> peak_hold_{};
   bool peak_init_ = false;
   int  peak_nbins_ = 40;
   int  peak_lo_ = 2442;

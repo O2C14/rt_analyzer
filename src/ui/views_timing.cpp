@@ -33,8 +33,8 @@ void draw_timing_window(Engine& eng, UiState& st) {
       double a = 1e18, b = -1.0;
       for (const auto& e : pkts) {
         if (!packet_visible_global(e.pkt, st)) continue;
-        double ts = samples_to_us(e.pkt.t_start) * 1e-6;
-        double te = samples_to_us(e.pkt.t_end) * 1e-6;
+        double ts = samples_to_us(e.pkt.t_start, eng.store().fs_hz()) * 1e-6;
+        double te = samples_to_us(e.pkt.t_end, eng.store().fs_hz()) * 1e-6;
         if (ts < a) a = ts;
         if (te > b) b = te;
       }
@@ -88,7 +88,7 @@ void draw_timing_window(Engine& eng, UiState& st) {
 
   eng.store().with_read_lock([&](const std::vector<PacketEntry>& pkts) {
     if (st.tm_live_edge && !pkts.empty()) {
-      double latest = samples_to_us(pkts.back().pkt.t_end) * 1e-6;
+      double latest = samples_to_us(pkts.back().pkt.t_end, eng.store().fs_hz()) * 1e-6;
       st.tm_t0 = std::max(0.0, latest - st.tm_span * 0.92);
     }
 
@@ -148,8 +148,8 @@ void draw_timing_window(Engine& eng, UiState& st) {
     double t_lo = st.tm_t0 - 0.004;
     double t_hi = st.tm_t0 + st.tm_span;
     auto it = std::lower_bound(pkts.begin(), pkts.end(), t_lo,
-                               [](const PacketEntry& e, double v) {
-                                 return samples_to_us(e.pkt.t_start) * 1e-6 < v;
+                               [&](const PacketEntry& e, double v) {
+                                 return samples_to_us(e.pkt.t_start, eng.store().fs_hz()) * 1e-6 < v;
                                });
 
     ImVec2 mpos = ImGui::GetIO().MousePos;
@@ -161,9 +161,9 @@ void draw_timing_window(Engine& eng, UiState& st) {
 
     for (; it != pkts.end(); ++it) {
       const auto& p = it->pkt;
-      double ts = samples_to_us(p.t_start) * 1e-6;
+      double ts = samples_to_us(p.t_start, eng.store().fs_hz()) * 1e-6;
       if (ts > t_hi) break;
-      double te = samples_to_us(p.t_end) * 1e-6;
+      double te = samples_to_us(p.t_end, eng.store().fs_hz()) * 1e-6;
       if (te < st.tm_t0) continue;
       if (!packet_visible_global(p, st)) continue;
 
@@ -246,8 +246,8 @@ void draw_timing_window(Engine& eng, UiState& st) {
 
     if (hover_id != 0 && hover_pe) {
       const auto& p = hover_pe->pkt;
-      std::string ts_str = format_time(samples_to_us(p.t_start) * 1e-6, st.time_unit);
-      std::string dur_str = format_delta_time(samples_to_us(p.t_end - p.t_start) * 1e-6, st.time_unit);
+      std::string ts_str = format_time(samples_to_us(p.t_start, eng.store().fs_hz()) * 1e-6, st.time_unit);
+      std::string dur_str = format_delta_time(samples_to_us(p.t_end - p.t_start, eng.store().fs_hz()) * 1e-6, st.time_unit);
       ImGui::BeginTooltip();
       ImGui::Text("#%llu  %s  Ch %d (%d MHz)  RSSI %.1f dBm",
                   (unsigned long long)p.id, phy_name(p.phy), p.rf_ch, 2402 + p.rf_ch, p.rssi_dbm);

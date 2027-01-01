@@ -45,6 +45,7 @@ int main(int argc, char** argv) {
   double speed = 1.0;
   double quit_after = 0.0;
   int lo_mhz = 2442;
+  int msps = 80;
   int win_w = 1600, win_h = 960;
 
   for (int i = 1; i < argc; ++i) {
@@ -55,6 +56,7 @@ int main(int argc, char** argv) {
     else if (a == "--show-mhdt") show_mhdt = true;
     else if (a == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
     else if (a == "--lo" && i + 1 < argc) lo_mhz = std::atoi(argv[++i]);
+    else if (a == "--msps" && i + 1 < argc) msps = std::atoi(argv[++i]);
     else if (a == "--screenshot" && i + 1 < argc) screenshot_path = argv[++i];
     else if (a == "--quit-after" && i + 1 < argc) quit_after = std::atof(argv[++i]);
     else if (a == "--width" && i + 1 < argc) win_w = std::atoi(argv[++i]);
@@ -115,6 +117,7 @@ int main(int argc, char** argv) {
   rta::Engine eng(ecfg);
   rta::ui::UiState st;
   st.lo_mhz = lo_mhz;
+  st.live_msps = msps;
   st.replay_speed = float(speed);
   st.show_mhdt = show_mhdt;
   std::snprintf(st.key_file_path, sizeof(st.key_file_path), "%s", eng.key_store().last_path().c_str());
@@ -130,7 +133,7 @@ int main(int argc, char** argv) {
       if (!eng.start_replay(replay_path, speed, false, &err)) st.status_msg = "Replay error: " + err;
       else st.status_msg = "Replaying " + replay_path;
     } else if (want_live) {
-      if (!eng.start_live(st.sock_path, st.lo_mhz, 40, &err)) st.status_msg = "Live error: " + err;
+      if (!eng.start_live(st.sock_path, st.lo_mhz, st.live_msps, &err)) st.status_msg = "Live error: " + err;
       else st.status_msg = "Streaming live 40 MSps from MT7927";
     }
   }
@@ -166,14 +169,14 @@ int main(int argc, char** argv) {
             st.follow_tail = false;
             st.m1_id = e.pkt.id;
             st.has_m1 = true;
-            st.m1_sec = rta::samples_to_us(e.pkt.t_start) * 1e-6;
+            st.m1_sec = rta::samples_to_us(e.pkt.t_start, eng.store().fs_hz()) * 1e-6;
             st.tm_live_edge = false;
             st.tm_t0 = std::max(0.0, st.m1_sec - 0.008);
             st.tm_span = 0.024;
             if (st.anchors.empty()) {
               rta::ui::TimeAnchor a1;
               a1.id = st.next_anchor_id++;
-              a1.t_sec = rta::samples_to_us(e.pkt.t_start) * 1e-6;
+              a1.t_sec = rta::samples_to_us(e.pkt.t_start, eng.store().fs_hz()) * 1e-6;
               a1.snapped = true;
               a1.snap_pkt_id = e.pkt.id;
               a1.snap_is_end = false;
@@ -181,7 +184,7 @@ int main(int argc, char** argv) {
               // Second anchor snapped to a nearby later packet
               for (size_t j = i + 1; j < pkts.size(); ++j) {
                 if (!rta::ui::packet_visible_global(pkts[j].pkt, st)) continue;
-                double t2 = rta::samples_to_us(pkts[j].pkt.t_start) * 1e-6;
+                double t2 = rta::samples_to_us(pkts[j].pkt.t_start, eng.store().fs_hz()) * 1e-6;
                 if (t2 > a1.t_sec + 0.002) {
                   rta::ui::TimeAnchor a2;
                   a2.id = st.next_anchor_id++;

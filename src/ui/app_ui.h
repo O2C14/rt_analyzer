@@ -55,6 +55,7 @@ struct UiState {
   char sock_path[256]   = "/tmp/mt7927-sdr.sock";
   char replay_path[512] = "capture.wf0";
   int  lo_mhz = 2442;
+  int  live_msps = 80;
   float replay_speed = 1.0f;
   bool replay_loop = false;
   float snr_thresh_db = 10.0f;

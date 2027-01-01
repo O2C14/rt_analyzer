@@ -35,7 +35,7 @@ uint64_t PacketStore::append(Packet&& p) {
   if (p.rf_ch >= 0 && p.rf_ch < 79) ch_counts_[size_t(p.rf_ch)]++;
 
   // Update 0.5 s throughput buckets based on packet air time
-  double t_sec = samples_to_us(p.t_start) * 1e-6;
+  double t_sec = samples_to_us(p.t_start, fs_hz()) * 1e-6;
   if (tput_first_t_ < 0.0) {
     tput_first_t_ = t_sec;
     tput_bin_t0_ = t_sec;
@@ -142,7 +142,7 @@ void PacketStore::reset_peak_hold() {
   peak_init_ = false;
 }
 
-void PacketStore::copy_peak_hold(std::array<float, 64>& out, int& nbins, int& lo_mhz) const {
+void PacketStore::copy_peak_hold(std::array<float, 96>& out, int& nbins, int& lo_mhz) const {
   std::lock_guard<std::mutex> lk(spec_mtx_);
   out = peak_hold_;
   nbins = peak_nbins_;
@@ -185,7 +185,7 @@ bool PacketStore::export_csv(const std::string& path) const {
     else                       std::snprintf(idbuf, sizeof(idbuf), "0x%06X", p.lap);
     std::string esc_info = info;
     std::replace(esc_info.begin(), esc_info.end(), '"', '\'');
-    ofs << p.id << ',' << std::fixed << std::setprecision(2) << samples_to_us(p.t_start)
+    ofs << p.id << ',' << std::fixed << std::setprecision(2) << samples_to_us(p.t_start, fs_hz())
         << ',' << phy_name(p.phy) << ',' << p.rf_ch << ',' << (p.rf_ch >= 0 ? 2402 + p.rf_ch : 0)
         << ',' << std::setprecision(1) << p.rssi_dbm << ',' << p.snr_db
         << ',' << p.cfo_hz << ',' << std::setprecision(2) << p.evm_pct

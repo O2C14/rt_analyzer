@@ -16,6 +16,7 @@ int main(int argc, char** argv) {
   double speed = 0.0;
   double dur_s = 5.0;
   int lo_mhz = 2442;
+  int msps = 80;
   int workers = 4;
   bool enable_ws = true;
   float snr_db = 10.0f;
@@ -26,6 +27,7 @@ int main(int argc, char** argv) {
     else if (a == "--live") live = true;
     else if (a == "--sock" && i + 1 < argc) sock_path = argv[++i];
     else if (a == "--lo" && i + 1 < argc) lo_mhz = std::atoi(argv[++i]);
+    else if (a == "--msps" && i + 1 < argc) msps = std::atoi(argv[++i]);
     else if (a == "--dur" && i + 1 < argc) dur_s = std::atof(argv[++i]);
     else if (a == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
     else if (a == "--workers" && i + 1 < argc) workers = std::atoi(argv[++i]);
@@ -48,7 +50,7 @@ int main(int argc, char** argv) {
 
   std::string err;
   auto t0 = std::chrono::steady_clock::now();
-  bool ok = live ? eng.start_live(sock_path, lo_mhz, 40, &err)
+  bool ok = live ? eng.start_live(sock_path, lo_mhz, msps, &err)
                  : eng.start_replay(replay_path, speed, false, &err);
   if (!ok) {
     std::fprintf(stderr, "[ERROR] start failed: %s\n", err.c_str());

@@ -63,7 +63,7 @@ void draw_overview_window(Engine& eng, UiState& st) {
     if (eng.store().get_by_id(st.selected_id, pe)) {
       st.m1_id = pe.pkt.id;
       st.has_m1 = true;
-      st.m1_sec = samples_to_us(pe.pkt.t_start) * 1e-6;
+      st.m1_sec = samples_to_us(pe.pkt.t_start, eng.store().fs_hz()) * 1e-6;
     }
   }
   ImGui::SameLine();
@@ -167,7 +167,7 @@ void draw_overview_window(Engine& eng, UiState& st) {
             st.follow_tail = false;
             st.hl_pos = -1;
             st.hl_size = 0;
-            double t = samples_to_us(p.t_start) * 1e-6;
+            double t = samples_to_us(p.t_start, eng.store().fs_hz()) * 1e-6;
             if (t < st.tm_t0 || t > st.tm_t0 + st.tm_span) {
               st.tm_live_edge = false;
               st.tm_t0 = std::max(0.0, t - 0.5 * st.tm_span);
@@ -176,7 +176,7 @@ void draw_overview_window(Engine& eng, UiState& st) {
 
           // Col 1: Time
           ImGui::TableNextColumn();
-          double t_s = samples_to_us(p.t_start) * 1e-6;
+          double t_s = samples_to_us(p.t_start, eng.store().fs_hz()) * 1e-6;
           std::string t_str = format_time(t_s, st.time_unit);
           ImGui::TextUnformatted(t_str.c_str());
 
@@ -184,7 +184,7 @@ void draw_overview_window(Engine& eng, UiState& st) {
           ImGui::TableNextColumn();
           double dt_s = 0.0;
           if (row > 0) {
-            double prev_s = samples_to_us(pkts[indices[size_t(row - 1)]].pkt.t_start) * 1e-6;
+            double prev_s = samples_to_us(pkts[indices[size_t(row - 1)]].pkt.t_start, eng.store().fs_hz()) * 1e-6;
             dt_s = t_s - prev_s;
           }
           std::string dt_str = format_delta_time(dt_s, st.time_unit);

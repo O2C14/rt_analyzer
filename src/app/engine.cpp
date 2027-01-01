@@ -10,7 +10,7 @@
 namespace rta {
 
 Engine::Engine(const EngineConfig& cfg)
-    : cfg_(cfg), ring_(25), per_worker_load_(size_t(std::max(1, cfg.num_workers))) {
+    : cfg_(cfg), ring_(26), per_worker_load_(size_t(std::max(1, cfg.num_workers))) {
   for (auto& a : per_worker_load_) a.store(0.0);
   key_store_.load_file();
 
@@ -85,6 +85,7 @@ bool Engine::start_with_source(std::unique_ptr<IqSource> src, std::string* err) 
   dc.lo_mhz = si.lo_mhz;
   cfg_.demod.fs_hz = si.fs_hz;
   proto_->set_time_base(si.fs_hz, si.t0_wall);
+  store_.set_fs_hz(si.fs_hz);
 
   detector_ = make_burst_detector(
       dc,
@@ -519,7 +520,7 @@ void Engine::worker_loop(int wid) {
     size_t n = size_t(std::max<int64_t>(0, job.s1 - job.s0));
     out.clear();
 
-    if (n > 0 && n <= 300000) {
+    if (n > 0 && n <= 600000) {
       iq.resize(n);
       if (ring_.read_complex(job.s0, n, iq.data(), /*remove_dc=*/false)) {
         auto tgt = proto_->targets();
