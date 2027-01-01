@@ -136,6 +136,10 @@ void draw_top_toolbar(Engine& eng, UiState& st) {
     ImGui::Checkbox("Show mHDT", &st.show_mhdt);
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("Show captured mHDT bursts (default OFF; mHDT packets are still captured in background)");
+    ImGui::SameLine(0, 6);
+    ImGui::Checkbox("Show QHS", &st.show_qhs);
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Show captured QHS bursts (default OFF; QHS packets are still captured in background)");
     ImGui::SameLine(0, 8);
     ImGui::SetNextItemWidth(54);
     const char* unit_items[] = {"s", "ms", "us", "ns"};

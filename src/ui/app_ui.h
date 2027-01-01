@@ -76,6 +76,7 @@ struct UiState {
   // Global display filters & units
   bool     filter_crc_only = false;   // Global CRC OK filter (Overview + Timing + RF Timing)
   bool     show_mhdt = false;         // Global mHDT display toggle (default OFF; still captured)
+  bool     show_qhs = false;          // Global QHS display toggle (default OFF; still captured)
   TimeUnit time_unit = TimeUnit::Ms;  // Global time unit (s / ms / us / ns)
 
   // Overview pane filters
@@ -129,6 +130,7 @@ struct UiState {
 inline bool packet_visible_global(const Packet& p, const UiState& st) {
   if (st.filter_crc_only && !p.crc_ok) return false;
   if (!st.show_mhdt && phy_is_mhdt(p.phy)) return false;
+  if (!st.show_qhs && phy_is_qhs(p.phy)) return false;
   return true;
 }
 

@@ -115,9 +115,9 @@ void draw_timing_window(Engine& eng, UiState& st) {
     dl->AddLine(ImVec2(plot_x0, p0.y), ImVec2(plot_x0, p1.y), IM_COL32(50, 62, 82, 255));
     dl->AddLine(ImVec2(p0.x, plot_y0), ImVec2(p1.x, plot_y0), IM_COL32(50, 62, 82, 255));
 
-    // Swimlane definitions: 6 PHY lanes including dedicated mHDT row!
-    const int n_lanes = st.tm_by_channel ? 8 : 6;
-    const char* phy_lanes[6] = {"BLE ADV", "BLE 1M/2M", "BR 1M", "EDR 2M", "EDR 3M", "mHDT"};
+    // Swimlane definitions: 7 PHY lanes including dedicated mHDT (5) and QHS (6) rows!
+    const int n_lanes = st.tm_by_channel ? 8 : 7;
+    const char* phy_lanes[7] = {"BLE ADV", "BLE 1M/2M", "BR 1M", "EDR 2M", "EDR 3M", "mHDT", "QHS"};
     const char* ch_lanes[8]  = {"Ch 0-9", "Ch 10-19", "Ch 20-29", "Ch 30-39",
                                 "Ch 40-49", "Ch 50-59", "Ch 60-69", "Ch 70-78"};
     float lane_h = plot_h / float(n_lanes);
@@ -128,9 +128,12 @@ void draw_timing_window(Engine& eng, UiState& st) {
       if (l & 1) dl->AddRectFilled(ImVec2(plot_x0, ly0), ImVec2(plot_x1, ly1), IM_COL32(20, 25, 36, 160));
       dl->AddLine(ImVec2(p0.x, ly1), ImVec2(p1.x, ly1), IM_COL32(36, 44, 58, 200));
       const char* lbl = st.tm_by_channel ? ch_lanes[l] : phy_lanes[l];
-      ImU32 lbl_col = (!st.tm_by_channel && l == 5)
-                          ? (st.show_mhdt ? IM_COL32(255, 175, 255, 255) : IM_COL32(110, 118, 132, 200))
-                          : IM_COL32(175, 190, 215, 255);
+      ImU32 lbl_col = IM_COL32(175, 190, 215, 255);
+      if (!st.tm_by_channel && l == 5) {
+        lbl_col = st.show_mhdt ? IM_COL32(255, 175, 255, 255) : IM_COL32(110, 118, 132, 200);
+      } else if (!st.tm_by_channel && l == 6) {
+        lbl_col = st.show_qhs ? IM_COL32(255, 175, 95, 255) : IM_COL32(110, 118, 132, 200);
+      }
       dl->AddText(ImVec2(p0.x + 5.0f, ly0 + (lane_h - 14.0f) * 0.5f), lbl_col, lbl);
     }
 
@@ -176,7 +179,8 @@ void draw_timing_window(Engine& eng, UiState& st) {
         else if (p.phy == Phy::BR1M)                              lane = 2;
         else if (p.phy == Phy::EDR2M)                             lane = 3;
         else if (p.phy == Phy::EDR3M)                             lane = 4;
-        else                                                      lane = 5;  // mHDT
+        else if (phy_is_mhdt(p.phy))                              lane = 5;  // mHDT
+        else                                                      lane = 6;  // QHS
       }
 
       float x0 = plot_x0 + float((ts - st.tm_t0) / st.tm_span) * plot_w;

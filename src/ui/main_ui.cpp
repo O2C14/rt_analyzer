@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
   bool want_live = false;
   bool auto_start = false;
   bool show_mhdt = false;
+  bool show_qhs = false;
   double speed = 1.0;
   double quit_after = 0.0;
   int lo_mhz = 2442;
@@ -54,6 +55,7 @@ int main(int argc, char** argv) {
     else if (a == "--live") want_live = true;
     else if (a == "--auto-start") auto_start = true;
     else if (a == "--show-mhdt") show_mhdt = true;
+    else if (a == "--show-qhs") show_qhs = true;
     else if (a == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
     else if (a == "--lo" && i + 1 < argc) lo_mhz = std::atoi(argv[++i]);
     else if (a == "--msps" && i + 1 < argc) msps = std::atoi(argv[++i]);
@@ -120,6 +122,7 @@ int main(int argc, char** argv) {
   st.live_msps = msps;
   st.replay_speed = float(speed);
   st.show_mhdt = show_mhdt;
+  st.show_qhs = show_qhs;
   std::snprintf(st.key_file_path, sizeof(st.key_file_path), "%s", eng.key_store().last_path().c_str());
 
   if (!replay_path.empty()) {
@@ -161,7 +164,7 @@ int main(int argc, char** argv) {
           const auto& e = pkts[i];
           if (!rta::ui::packet_visible_global(e.pkt, st)) continue;
           if (e.pkt.crc_ok &&
-              (rta::phy_is_mhdt(e.pkt.phy) ||
+              (rta::phy_is_mhdt(e.pkt.phy) || rta::phy_is_qhs(e.pkt.phy) ||
                (e.has_ws && (e.pkt.phy == rta::Phy::EDR3M || e.ws.protocol == "ATT" ||
                              e.ws.protocol == "RFCOMM" || e.ws.protocol == "BTL2CAP")))) {
             st.selected_id = e.pkt.id;
