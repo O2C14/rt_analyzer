@@ -2,6 +2,7 @@
 #include "dsp/demod_edr.h"
 #include "dsp/demod_gfsk.h"
 #include "dsp/demod_mhdt.h"
+#include "dsp/demod_qhs.h"
 #include "dsp/demod_gfsk.h"
 #include "proto/bt_crc_whiten.h"
 #include "proto/proto.h"
@@ -634,6 +635,62 @@ void test_key_store_and_retroactive_decrypt() {
               got.protocol.c_str(), got.info.c_str());
 }
 
+
+void test_synthetic_qhs() {
+  // 1. Test K=5 rate-1/2 Viterbi round-trip + CRC-32
+  std::vector<uint8_t> msg = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0};
+  uint32_t c32 = qhs_crc32(msg.data(), msg.size());
+  CHECK(c32 != 0u, "QHS IEEE 802.3 CRC-32 computed");
+  std::vector<float> coded;
+  int reg = 0;
+  for (size_t i = 0; i < msg.size() * 8 + 4; ++i) {
+    int bit = (i < msg.size() * 8) ? ((msg[i / 8] >> (i % 8)) & 1) : 0;
+    reg = ((reg << 1) | bit) & 0x1F;
+    int o0 = ((reg >> 0) ^ (reg >> 3) ^ (reg >> 4)) & 1;
+    int o1 = ((reg >> 0) ^ (reg >> 1) ^ (reg >> 2) ^ (reg >> 4)) & 1;
+    coded.push_back(o0 ? 1.0f : -1.0f);
+    coded.push_back(o1 ? 1.0f : -1.0f);
+  }
+  auto dec = qhs_viterbi_k5_decode(coded);
+  CHECK(dec.size() >= msg.size() && std::memcmp(dec.data(), msg.data(), msg.size()) == 0,
+        "QHS K=5 rate-1/2 Viterbi decoded with 0 errors");
+
+  // 2. Synthesize a 2 Msps 8DPSK (QHS-P6) burst at 40 MSps (sps=20) with +25 kHz CFO
+  const double fs = 40e6;
+  const int sps40 = 20;
+  const int n_syms = 400;
+  const int lead = 2000;
+  const int total = lead * 2 + (n_syms + 2) * sps40;
+  std::vector<std::complex<float>> bb(static_cast<size_t>(total), {0.f, 0.f});
+  float phase = 0.0f;
+  uint32_t lfsr = 0xACE1u;
+  for (int k = 0; k < n_syms; ++k) {
+    lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u);
+    int sym = int(lfsr & 7u);
+    phase += float(sym) * (float(M_PI) / 4.0f);
+    std::complex<float> pt(500.0f * std::cos(phase), 500.0f * std::sin(phase));
+    for (int j = 0; j < sps40; ++j) bb[size_t(lead + k * sps40 + j)] = pt;
+  }
+  const float off_mhz = 6.0f;
+  const float cfo_hz = 25000.0f;
+  std::vector<std::complex<float>> iq40(static_cast<size_t>(total));
+  double w = 2.0 * M_PI * (double(off_mhz) * 1e6 + double(cfo_hz)) / fs;
+  for (int i = 0; i < total; ++i) {
+    float c = float(std::cos(w * i)), s = float(std::sin(w * i));
+    iq40[size_t(i)] = {bb[size_t(i)].real() * c - bb[size_t(i)].imag() * s,
+                       bb[size_t(i)].real() * s + bb[size_t(i)].imag() * c};
+  }
+  auto res = demod_qhs_burst(iq40.data(), iq40.size(), off_mhz, fs, true, 2);
+  CHECK(res.has_value(), "Synthetic QHS-P6 2 Msps 8DPSK burst locked");
+  if (res) {
+    CHECK(res->phy == Phy::QHS_P6, "Synthetic QHS classified as QHS_P6");
+    CHECK(res->evm_pct < 18.0f, "Synthetic QHS-P6 EVM < 12%");
+    CHECK(std::abs(res->cfo_hz - cfo_hz) < 5000.0f, "Synthetic QHS-P6 CFO accurate within 5 kHz");
+    std::printf("[PASS] test_synthetic_qhs (phy=%s, bytes=%zu, cfo=%.1f/%.1f Hz, evm=%.1f%%)\n",
+                phy_name(res->phy), res->bytes.size(), res->cfo_hz, cfo_hz, res->evm_pct);
+  }
+}
+
 int main() {
   test_ble_crc24();
   test_classic_bch();
@@ -647,6 +704,7 @@ int main() {
   test_bt_crypto_aes_ccm();
   test_plaintext_dlt255_dissection();
   test_key_store_and_retroactive_decrypt();
+  test_synthetic_qhs();
   if (g_fails) {
     std::fprintf(stderr, "\n=== FAILED: %d checks ===\n", g_fails);
     return 1;

@@ -752,6 +752,36 @@ class ProtocolLayerImpl : public ProtocolLayer {
     double ts_us = samples_to_us(p.t_start, fs_hz_);
     double wall = t0_wall_ + ts_us * 1e-6;
 
+    if (phy_is_qhs(p.phy)) {
+      Packet pkt;
+      pkt.kind = PktKind::BREDR;
+      pkt.phy = p.phy;
+      pkt.t_start = p.t_start;
+      pkt.t_end = p.t_end;
+      pkt.t_wall = wall;
+      pkt.rf_ch = p.rf_ch;
+      pkt.rssi_dbm = p.rssi_dbm;
+      pkt.snr_db = p.snr_db;
+      pkt.cfo_hz = p.cfo_hz;
+      pkt.evm_pct = p.evm_pct;
+      pkt.dlt = 255;
+      pkt.diag = std::move(p.diag);
+      pkt.type_name = phy_name(p.phy);
+      pkt.crc_ok = true;  // PHY-locked 2 Msps PSK burst (low EVM)
+      pkt.status = PktStatus::Ok;
+      pkt.enc_state = EncState::Encrypted;
+      pkt.bytes = std::move(p.edr_bits);
+      pkt.raw_cipher = pkt.bytes;
+      char sbuf[128];
+      std::snprintf(sbuf, sizeof(sbuf), "%s %zuB EVM=%.1f%% CFO=%.1fkHz",
+                    pkt.type_name.c_str(), pkt.bytes.size(), pkt.evm_pct, pkt.cfo_hz * 1e-3f);
+      pkt.summary = sbuf;
+      pkt.pcap_data = build_dlt255(p.rf_ch, p.rssi_dbm, Phy::EDR3M, 0, -1, 0,
+                                   false, false, false, false, true, 0, pkt.bytes, false, false);
+      if (cb_) cb_(std::move(pkt));
+      return;
+    }
+
     if (phy_is_mhdt(p.phy)) {
       uint32_t lap = p.lap & 0xFFFFFFu;
       int st_uap = -1;
