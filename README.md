@@ -24,11 +24,12 @@ cmake --build build -j$(nproc)
 ## Running
 
 ```bash
-# Live MT7927 capture (auto-detects Wayland/X11)
-./tools/run_ui.sh --live
+# Open the workstation UI in IDLE state (no automatic capture on startup)
+./tools/run_ui.sh
 
-# Offline replay of a recorded 40 MSps .wf0 capture
-./tools/run_ui.sh --replay path/to/capture.wf0 --speed 1.0
+# Auto-start live MT7927 capture or offline .wf0 replay (optional debug/automation flags)
+./tools/run_ui.sh --live --auto-start
+./tools/run_ui.sh --replay path/to/capture.wf0 --auto-start --speed 1.0 [--show-mhdt]
 
 # Headless CLI capture & PCAPNG export
 ./build/rt_analyzer_cli --live --dur 10 --lo 2442 --pcapng /tmp/capture.pcapng
@@ -44,3 +45,17 @@ cmake --build build -j$(nproc)
     - **mHDT 8M (8 Mbps)**: 4.000 Msps pi/4-DQPSK, 8 us CW preamble, 11-symbol 4 Msps EDR Sync (`±2 MHz` 4-quadrant pull-in), 18-symbol all-zero trailer.
     - **mHDT 4M (4 Mbps)**: 2.000 Msps pi/4-DQPSK, 10 us CW preamble, 11-symbol 2 Msps EDR Sync (`±1 MHz` 4-quadrant pull-in), 10-symbol all-zero trailer.
     - **mHDT 6M (6 Mbps)**: 2.000 Msps 8DPSK (3 bits/symbol), CW preamble, 11-symbol 2 Msps EDR Sync (`±1 MHz` 8-sector pull-in), 8-cluster constellation & RMS EVM %.
+
+## Workstation UI, Timing Anchors & Retroactive Decryption
+
+- **Global Filters & Selectable Time Units**:
+  - **CRC OK** applies globally across `Protocol Overview`, `Instant Timing View`, and `RF Channel Timing View`.
+  - **Show mHDT** defaults to **OFF** (mHDT bursts are still captured and stored in the background, and can be toggled on at any time or via `--show-mhdt`).
+  - **Time Unit (`s / ms / us / ns`)** scales timestamps, deltas, axis ticks, and anchor measurements across all views.
+  - Launching `./build/rt_analyzer` starts in **IDLE** state unless `--auto-start` is explicitly supplied.
+- **Synchronized Timing Views**:
+  - **Instant Timing View**: 6 PHY swimlanes including a dedicated **`mHDT`** row, RSSI-modulated packet icon brightness, shared time anchors, and click-to-jump synchronization with `Protocol Overview`.
+  - **RF Channel Timing View**: Docked beside `Protocol Overview`, rendering exact per-channel (`Ch 0..78`, `2402–2480 MHz`) rows with RSSI brightness, synchronized selection highlight, multi-anchor add/delete/drag with **packet-edge snapping**, right-side chronological anchor timestamps, and **adjacent-anchor `Δt` overlay on hover**.
+- **Automatic Encryption Detection, Key Persistence & Secondary Wireshark Dissection (`src/proto/bt_crypto.*`, `src/proto/key_store.*`)**:
+  - Automatically distinguishes plaintext vs. encrypted BLE and Classic BR/EDR links; marks plaintext Classic BR/EDR frames with DLT 255 `0x0008` (`bredr_payload_decrypted`) so Wireshark dissects `L2CAP` / `RFCOMM` / `SDP` / `AVDTP` / `LMP` instead of displaying `Encrypted Data`.
+  - Captures BLE `SKDm/IVm` (`LL_ENC_REQ`) and `SKDs/IVs` (`LL_ENC_RSP`), persists user keys (`BLE_LTK`, `BLE_SK_IV`, `BREDR_E0`, `BREDR_AES_CCM`) in `~/.config/rt_analyzer/keys.json` (auto-loaded on startup), and supports retroactive per-device decryption with automatic secondary Wireshark re-dissection.
