@@ -263,11 +263,13 @@ bool KeyStore::target_matches_bredr(const std::string& target, uint32_t lap,
   if (t == lap_buf || t == (lap_buf + 2)) return true;
   if (!src.empty() && normalize_target_str(src) == t) return true;
   if (!dst.empty() && normalize_target_str(dst) == t) return true;
-  // Also match trailing LAP of a BD_ADDR string like "00:BB:43:43:B2:8E"
+  // Also match trailing LAP of a BD_ADDR string ("00:BB:43:43:B2:8E" or "00BB4343B28E")
   if (t.size() == 17 && t[2] == ':') {
     std::string tail;
     for (size_t i = 9; i < t.size(); ++i) if (t[i] != ':') tail.push_back(t[i]);
     if (tail == (lap_buf + 2)) return true;
+  } else if (t.size() == 12) {
+    if (t.substr(6, 6) == (lap_buf + 2)) return true;
   }
   return false;
 }

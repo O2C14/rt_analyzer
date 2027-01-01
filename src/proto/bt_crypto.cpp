@@ -345,25 +345,107 @@ void bredr_e0_crypt(const uint8_t* kc_prime, size_t kc_len,
   for (size_t i = 0; i < nbytes; ++i) out[i] = in[i] ^ ks[i];
 }
 
-bool bredr_ccm_decrypt(const uint8_t key_be[16], const uint8_t nonce13[13],
-                       uint8_t aad, const uint8_t* cipher_plus_mic, size_t len,
-                       std::vector<uint8_t>& plaintext_out) {
-  if (len < 5) return false;
+namespace {
+
+// BR/EDR ACL-U CBC-MAC (Bluetooth Core Spec Vol 2 Part H §9.1):
+// B1 omits the 2-byte AAD length prefix: B1 = [0x00, (ptype<<3)|lt_addr, llid, 0..0].
+void bredr_ccm_compute_cbc_mac(const uint8_t key[16], const uint8_t nonce13[13],
+                               uint8_t lt_addr, uint8_t ptype, uint8_t llid,
+                               const uint8_t* pt, size_t len, uint8_t mac_out[16]) {
+  uint8_t blk[16] = {};
+  blk[0] = 0x49;
+  std::memcpy(blk + 1, nonce13, 13);
+  blk[14] = static_cast<uint8_t>((len >> 8) & 0xFF);
+  blk[15] = static_cast<uint8_t>(len & 0xFF);
+  uint8_t x[16] = {};
+  aes128_encrypt_block(key, blk, x);
+
+  std::memset(blk, 0, 16);
+  blk[0] = 0x00;
+  blk[1] = static_cast<uint8_t>(((ptype & 0x0Fu) << 3) | (lt_addr & 0x07u));
+  blk[2] = static_cast<uint8_t>(llid & 0x03u);
+  for (int i = 0; i < 16; ++i) blk[i] ^= x[i];
+  aes128_encrypt_block(key, blk, x);
+
+  for (size_t off = 0; off < len; off += 16) {
+    std::memset(blk, 0, 16);
+    size_t chunk = std::min<size_t>(16, len - off);
+    std::memcpy(blk, pt + off, chunk);
+    for (int i = 0; i < 16; ++i) blk[i] ^= x[i];
+    aes128_encrypt_block(key, blk, x);
+  }
+  std::memcpy(mac_out, x, 16);
+}
+
+}  // namespace
+
+void bredr_ccm_build_nonce(const uint8_t iv_le[8], uint64_t pld_counter,
+                           bool dir_p2c, bool zero_len_cont, uint8_t nonce13[13]) {
+  nonce13[0] = static_cast<uint8_t>(pld_counter & 0xFFu);
+  nonce13[1] = static_cast<uint8_t>((pld_counter >> 8) & 0xFFu);
+  nonce13[2] = static_cast<uint8_t>((pld_counter >> 16) & 0xFFu);
+  nonce13[3] = static_cast<uint8_t>((pld_counter >> 24) & 0xFFu);
+  nonce13[4] = static_cast<uint8_t>(((pld_counter >> 32) & 0x0Fu) |
+                                    (zero_len_cont ? 0x10u : 0x00u) |
+                                    (dir_p2c ? 0x20u : 0x00u));
+  std::memcpy(nonce13 + 5, iv_le, 8);
+}
+
+bool bredr_ccm_encrypt(const uint8_t key_be[16], const uint8_t iv_le[8],
+                       uint64_t pld_counter, bool dir_p2c,
+                       uint8_t lt_addr, uint8_t ptype, uint8_t llid,
+                       const uint8_t* plaintext, size_t len,
+                       std::vector<uint8_t>& cipher_plus_mic_out) {
+  uint8_t nonce[13];
+  bool zlc = (len == 0 && (llid & 0x03u) == 1u);
+  bredr_ccm_build_nonce(iv_le, pld_counter, dir_p2c, zlc, nonce);
+
+  uint8_t mac[16];
+  bredr_ccm_compute_cbc_mac(key_be, nonce, lt_addr, ptype, llid, plaintext, len, mac);
+
+  cipher_plus_mic_out.resize(len + 4);
+  uint8_t s0[16];
+  ccm_ctr_crypt(key_be, nonce, plaintext, len, cipher_plus_mic_out.data(), s0);
+  for (int i = 0; i < 4; ++i) {
+    cipher_plus_mic_out[len + size_t(i)] = mac[i] ^ s0[i];
+  }
+  return true;
+}
+
+bool bredr_ccm_decrypt_nonce(const uint8_t key_be[16], const uint8_t nonce13[13],
+                             uint8_t lt_addr, uint8_t ptype, uint8_t llid,
+                             const uint8_t* cipher_plus_mic, size_t len,
+                             std::vector<uint8_t>& plaintext_out) {
+  if (len < 4) return false;
   size_t pt_len = len - 4;
   std::vector<uint8_t> pt(pt_len);
   uint8_t s0[16];
   ccm_ctr_crypt(key_be, nonce13, cipher_plus_mic, pt_len, pt.data(), s0);
 
   uint8_t mac[16];
-  ccm_compute_cbc_mac(key_be, nonce13, aad, pt.data(), pt_len, mac);
+  bredr_ccm_compute_cbc_mac(key_be, nonce13, lt_addr, ptype, llid, pt.data(), pt_len, mac);
 
   uint8_t diff = 0;
   for (int i = 0; i < 4; ++i) {
-    diff |= ((mac[i] ^ s0[i]) ^ cipher_plus_mic[pt_len + i]);
+    diff |= static_cast<uint8_t>((mac[i] ^ s0[i]) ^ cipher_plus_mic[pt_len + size_t(i)]);
   }
   if (diff != 0) return false;
   plaintext_out = std::move(pt);
   return true;
+}
+
+bool bredr_ccm_decrypt(const uint8_t key_be[16], const uint8_t iv_le[8],
+                       uint64_t pld_counter, bool dir_p2c,
+                       uint8_t lt_addr, uint8_t ptype, uint8_t llid,
+                       const uint8_t* cipher_plus_mic, size_t len,
+                       std::vector<uint8_t>& plaintext_out) {
+  if (len < 4) return false;
+  size_t pt_len = len - 4;
+  uint8_t nonce[13];
+  bool zlc = (pt_len == 0 && (llid & 0x03u) == 1u);
+  bredr_ccm_build_nonce(iv_le, pld_counter, dir_p2c, zlc, nonce);
+  return bredr_ccm_decrypt_nonce(key_be, nonce, lt_addr, ptype, llid,
+                                 cipher_plus_mic, len, plaintext_out);
 }
 
 
@@ -501,6 +583,36 @@ std::array<uint8_t, 16> bredr_sc_h3(const uint8_t lk_be[16],
   std::array<uint8_t, 16> kc{};
   std::memcpy(kc.data(), mac.data(), 16);
   return kc;
+}
+
+void bredr_sc_derive_kc(const uint8_t lk_be[16],
+                        const uint8_t a_c_be[6], const uint8_t a_p_be[6],
+                        const uint8_t r_c_ota[16], const uint8_t r_p_ota[16],
+                        uint8_t sres_c_ota[4], uint8_t sres_p_ota[4],
+                        uint8_t aco_be[8], uint8_t iv_le[8], uint8_t kc_be[16]) {
+  static const uint8_t kBtdk[4] = {'b', 't', 'd', 'k'};
+  auto k_auth = bredr_sc_h4(lk_be, kBtdk, a_c_be, a_p_be);
+  uint8_t r_c_be[16], r_p_be[16];
+  for (int i = 0; i < 16; ++i) {
+    r_c_be[i] = r_c_ota[15 - i];
+    r_p_be[i] = r_p_ota[15 - i];
+  }
+  uint8_t s1_be[4], s2_be[4], aco[8];
+  bredr_sc_h5(k_auth.data(), r_c_be, r_p_be, s1_be, s2_be, aco);
+  if (sres_c_ota) {
+    for (int i = 0; i < 4; ++i) sres_c_ota[i] = s1_be[3 - i];
+  }
+  if (sres_p_ota) {
+    for (int i = 0; i < 4; ++i) sres_p_ota[i] = s2_be[3 - i];
+  }
+  if (aco_be) std::memcpy(aco_be, aco, 8);
+  if (iv_le) {
+    for (int i = 0; i < 8; ++i) iv_le[i] = aco[7 - i];
+  }
+  if (kc_be) {
+    auto kc = bredr_sc_h3(lk_be, a_c_be, a_p_be, aco);
+    std::memcpy(kc_be, kc.data(), 16);
+  }
 }
 
 bool hex_to_bytes(const std::string& hex, std::vector<uint8_t>& out) {

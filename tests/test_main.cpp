@@ -637,58 +637,184 @@ void test_key_store_and_retroactive_decrypt() {
 
 
 void test_synthetic_qhs() {
-  // 1. Test K=5 rate-1/2 Viterbi round-trip + CRC-32
-  std::vector<uint8_t> msg = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0};
-  uint32_t c32 = qhs_crc32(msg.data(), msg.size());
-  CHECK(c32 != 0u, "QHS IEEE 802.3 CRC-32 computed");
-  std::vector<float> coded;
-  int reg = 0;
-  for (size_t i = 0; i < msg.size() * 8 + 4; ++i) {
-    int bit = (i < msg.size() * 8) ? ((msg[i / 8] >> (i % 8)) & 1) : 0;
-    reg = ((reg << 1) | bit) & 0x1F;
-    int o0 = ((reg >> 0) ^ (reg >> 3) ^ (reg >> 4)) & 1;
-    int o1 = ((reg >> 0) ^ (reg >> 1) ^ (reg >> 2) ^ (reg >> 4)) & 1;
-    coded.push_back(o0 ? 1.0f : -1.0f);
-    coded.push_back(o1 ? 1.0f : -1.0f);
-  }
-  auto dec = qhs_viterbi_k5_decode(coded);
-  CHECK(dec.size() >= msg.size() && std::memcmp(dec.data(), msg.data(), msg.size()) == 0,
-        "QHS K=5 rate-1/2 Viterbi decoded with 0 errors");
-
-  // 2. Synthesize a 2 Msps 8DPSK (QHS-P6) burst at 40 MSps (sps=20) with +25 kHz CFO
+  // Synthesize full baseband IQ bursts for ALL 5 QHS modes (P2, P3, P4, P5, P6)
+  // matching exact 20-sym preamble + 64-sym sync + 6-sym trailer (171717) + 8-sym Mode Header
+  // + coherent (P2/P3) / differential (P4/P5/P6) payload + K=5 FEC + whitening + IEEE 802.3 CRC-32.
   const double fs = 40e6;
-  const int sps40 = 20;
-  const int n_syms = 400;
-  const int lead = 2000;
-  const int total = lead * 2 + (n_syms + 2) * sps40;
-  std::vector<std::complex<float>> bb(static_cast<size_t>(total), {0.f, 0.f});
-  float phase = 0.0f;
-  uint32_t lfsr = 0xACE1u;
-  for (int k = 0; k < n_syms; ++k) {
-    lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u);
-    int sym = int(lfsr & 7u);
-    phase += float(sym) * (float(M_PI) / 4.0f);
-    std::complex<float> pt(500.0f * std::cos(phase), 500.0f * std::sin(phase));
-    for (int j = 0; j < sps40; ++j) bb[size_t(lead + k * sps40 + j)] = pt;
-  }
+  const int sps40 = 20;  // 2.000 Msps @ 40 MSps
   const float off_mhz = 6.0f;
   const float cfo_hz = 25000.0f;
-  std::vector<std::complex<float>> iq40(static_cast<size_t>(total));
-  double w = 2.0 * M_PI * (double(off_mhz) * 1e6 + double(cfo_hz)) / fs;
-  for (int i = 0; i < total; ++i) {
-    float c = float(std::cos(w * i)), s = float(std::sin(w * i));
-    iq40[size_t(i)] = {bb[size_t(i)].real() * c - bb[size_t(i)].imag() * s,
-                       bb[size_t(i)].real() * s + bb[size_t(i)].imag() * c};
+
+  auto bt_whiten = [](uint8_t init7, std::vector<uint8_t>& bits) {
+    if (init7 == 0) return;
+    uint8_t st = init7 & 0x7Fu;
+    for (size_t i = 0; i < bits.size(); ++i) {
+      uint8_t b = (st >> 6) & 1u;
+      bits[i] ^= b;
+      st = static_cast<uint8_t>(((st << 1) & 0x7Fu) | b);
+      if (b) st ^= (1u << 4);
+    }
+  };
+
+  // Gray maps matching ak.cs / al.cs (MSB-first per symbol)
+  static const double kQ4Ang[4] = {0.0, M_PI * 0.5, -M_PI * 0.5, M_PI};
+  static const double kQ8Ang[8] = {0.0, M_PI * 0.25, M_PI * 0.75, M_PI * 0.5,
+                                   -M_PI * 0.25, -M_PI * 0.5, M_PI, -M_PI * 0.75};
+
+  auto build_qhs_iq = [&](Phy mode, const std::vector<uint8_t>& payload,
+                          uint8_t wh_init7, uint32_t preload, bool flip_one_bit) {
+    // 1. Build 24-bit QHS Header + payload + 32-bit IEEE 802.3 CRC-32
+    std::vector<uint8_t> bits;
+    // Header: LINK=3 (1,1), NESN=0, SN=1, MD=0, rsv=000
+    bits.insert(bits.end(), {1, 1, 0, 1, 0, 0, 0, 0});
+    uint16_t dlen = uint16_t(payload.size());
+    for (int b = 0; b < 10; ++b) bits.push_back(uint8_t((dlen >> b) & 1u));
+    bits.insert(bits.end(), {1, 0, 0, 0, 0, 0});  // 6-bit tail
+    for (uint8_t byte : payload) {
+      for (int b = 0; b < 8; ++b) bits.push_back(uint8_t((byte >> b) & 1u));
+    }
+    uint32_t crc = qhs_crc32_bits(bits.data(), bits.size(), preload);
+    for (int b = 31; b >= 0; --b) bits.push_back(uint8_t((crc >> b) & 1u));
+    if (flip_one_bit) bits[30] ^= 1u;
+
+    // 2. Apply BT 7-bit whitening (if wh_init7 != 0)
+    bt_whiten(wh_init7, bits);
+
+    // 3. Tail bits + FEC encoding
+    std::vector<uint8_t> coded;
+    if (mode == Phy::QHS_P2 || mode == Phy::QHS_P3) {
+      int tail = 4;
+      int mod = (mode == Phy::QHS_P2) ? 1 : 3;
+      int rem = int((bits.size() + tail) % size_t(mod));
+      int pad = (rem == 0) ? 0 : (mod - rem);
+      bits.insert(bits.end(), size_t(tail + pad), 0u);
+      uint8_t sr[4] = {0, 0, 0, 0};
+      for (size_t i = 0; i < bits.size(); ++i) {
+        uint8_t in = bits[i];
+        uint8_t g0 = sr[2] ^ sr[3] ^ in;
+        uint8_t g1 = sr[0] ^ sr[1] ^ sr[3] ^ in;
+        sr[3] = sr[2]; sr[2] = sr[1]; sr[1] = sr[0]; sr[0] = in;
+        if (mode == Phy::QHS_P2 || (i % 3) != 1) {
+          coded.push_back(g0);
+          coded.push_back(g1);
+        }
+      }
+    } else if (mode == Phy::QHS_P5) {
+      int rem = int((bits.size() + 4) % 5);
+      int pad = (rem == 0) ? 0 : (5 - rem);
+      bits.insert(bits.end(), size_t(4 + pad), 0u);
+      uint8_t sr[4] = {0, 0, 0, 0};
+      for (size_t i = 0; i < bits.size(); ++i) {
+        uint8_t in = bits[i];
+        uint8_t g0 = sr[1] ^ sr[3] ^ in;
+        uint8_t g1 = sr[0] ^ sr[2] ^ sr[3] ^ in;
+        uint8_t g2 = sr[0] ^ sr[1] ^ sr[2] ^ sr[3] ^ in;
+        sr[3] = sr[2]; sr[2] = sr[1]; sr[1] = sr[0]; sr[0] = in;
+        if ((i % 5) == 0 || (i % 5) == 2) {
+          coded.push_back(g0); coded.push_back(g1); coded.push_back(g2);
+        }
+      }
+    } else {
+      coded = bits;
+    }
+    int bps = (mode == Phy::QHS_P2 || mode == Phy::QHS_P4) ? 2 : 3;
+    while (coded.size() % size_t(bps) != 0) coded.push_back(0u);
+
+    // 4. Modulate symbols: 20 preamble (+45) + 64 sync (pi/4-DQPSK) + 6 trailer (171717) + 8 Mode Header + payload
+    std::vector<std::complex<float>> syms;
+    double ph = 0.0;
+    auto push_rot = [&](double dph) {
+      ph += dph;
+      syms.emplace_back(float(500.0 * std::cos(ph)), float(500.0 * std::sin(ph)));
+    };
+    syms.emplace_back(500.0f, 0.0f);  // initial reference symbol
+    for (int i = 0; i < 20; ++i) push_rot(M_PI * 0.25);  // 20-sym preamble
+    uint32_t lfsr = 0x13579BDFu;
+    for (int i = 0; i < 64; ++i) {  // 64-sym pi/4-DQPSK sync word
+      lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xD0000001u);
+      push_rot(kQ4Ang[lfsr & 3u] + M_PI * 0.25);
+    }
+    for (int i = 0; i < 3; ++i) { push_rot(M_PI * 0.25); push_rot(-M_PI * 0.25); }  // 171717 trailer
+    // 8-sym Mode Header: [m0, 0, 0, 0, m1, 0, 0, 0]
+    double m0_ang = M_PI * 0.75, m1_ang = M_PI * 0.25;  // default P3
+    if (mode == Phy::QHS_P2)      { m0_ang = -M_PI * 0.25; m1_ang =  M_PI * 0.25; }
+    else if (mode == Phy::QHS_P3) { m0_ang =  M_PI * 0.75; m1_ang =  M_PI * 0.25; }
+    else if (mode == Phy::QHS_P4) { m0_ang =  M_PI * 0.75; m1_ang = -M_PI * 0.25; }
+    else if (mode == Phy::QHS_P5) { m0_ang =  M_PI * 0.75; m1_ang =  M_PI * 0.75; }
+    else if (mode == Phy::QHS_P6) { m0_ang =  M_PI * 0.75; m1_ang = -M_PI * 0.75; }
+    push_rot(m0_ang); push_rot(0.0); push_rot(0.0); push_rot(0.0);
+    push_rot(m1_ang); push_rot(0.0); push_rot(0.0); push_rot(0.0);
+    double ref_ph = ph;  // reference phase for coherent P2/P3!
+
+    size_t n_psym = coded.size() / size_t(bps);
+    for (size_t k = 0; k < n_psym; ++k) {
+      int v = 0;
+      for (int b = 0; b < bps; ++b) v = (v << 1) | int(coded[k * size_t(bps) + size_t(b)]);
+      if (mode == Phy::QHS_P2) {
+        double p = ref_ph + kQ4Ang[v] + double((k + 1) & 1u) * (M_PI * 0.25);
+        syms.emplace_back(float(500.0 * std::cos(p)), float(500.0 * std::sin(p)));
+      } else if (mode == Phy::QHS_P3) {
+        double p = ref_ph + kQ8Ang[v];
+        syms.emplace_back(float(500.0 * std::cos(p)), float(500.0 * std::sin(p)));
+      } else if (mode == Phy::QHS_P4) {
+        push_rot(kQ4Ang[v] + M_PI * 0.25);
+      } else {
+        push_rot(kQ8Ang[v]);
+      }
+    }
+
+    int lead = 400, tail_z = 400;
+    int total = lead + int(syms.size()) * sps40 + tail_z;
+    std::vector<std::complex<float>> iq40(size_t(total), {0.0f, 0.0f});
+    double w = 2.0 * M_PI * (double(off_mhz) * 1e6 + double(cfo_hz)) / fs;
+    for (size_t k = 0; k < syms.size(); ++k) {
+      for (int j = 0; j < sps40; ++j) {
+        int idx = lead + int(k) * sps40 + j;
+        float c = float(std::cos(w * idx)), s = float(std::sin(w * idx));
+        iq40[size_t(idx)] = {syms[k].real() * c - syms[k].imag() * s,
+                             syms[k].real() * s + syms[k].imag() * c};
+      }
+    }
+    return iq40;
+  };
+
+  struct Case { Phy mode; uint8_t wh; uint32_t preload; size_t plen; };
+  std::vector<Case> cases = {
+    {Phy::QHS_P2, 0x00, 0x00555555u, 0},
+    {Phy::QHS_P2, 0x5Eu, 0x00FF0000u ^ 0x445566u, 16},
+    {Phy::QHS_P3, 0x00, 0x00555555u, 24},
+    {Phy::QHS_P4, 0x63u, 0x00FF0000u ^ 0x445566u, 48},
+    {Phy::QHS_P5, 0x00, 0x00555555u, 32},
+    {Phy::QHS_P6, 0x75u, 0x00FF0000u ^ 0x445566u, 64},
+  };
+  std::vector<uint32_t> preloads = {0x00FF0000u ^ 0x445566u};
+
+  for (const auto& tc : cases) {
+    std::vector<uint8_t> pay(tc.plen);
+    for (size_t i = 0; i < tc.plen; ++i) pay[i] = uint8_t((i * 37 + 11) & 0xFF);
+
+    auto iq_ok = build_qhs_iq(tc.mode, pay, tc.wh, tc.preload, false);
+    auto res = demod_qhs_burst(iq_ok.data(), iq_ok.size(), off_mhz, fs, true, 2, preloads);
+    CHECK(res.has_value(), "Synthetic QHS burst locked");
+    if (res) {
+      CHECK(res->phy == tc.mode, "QHS auto-detected exact mode");
+      CHECK(res->sync_ok && res->crc_ok, "QHS sync_ok & IEEE 802.3 CRC-32 passed");
+      CHECK(res->payload_len == int(tc.plen), "QHS parsed exact DataLength");
+      CHECK(res->bytes.size() == 3 + tc.plen, "QHS recovered header + payload bytes");
+      if (tc.plen > 0 && res->bytes.size() == 3 + tc.plen) {
+        CHECK(std::memcmp(res->bytes.data() + 3, pay.data(), tc.plen) == 0, "QHS payload exact match");
+      }
+      CHECK(std::abs(res->cfo_hz - cfo_hz) < 5000.0f, "QHS CFO accurate within 5 kHz");
+    }
+
+    // 1-bit flipped burst must fail CRC-32!
+    if (tc.plen >= 16) {
+      auto iq_bad = build_qhs_iq(tc.mode, pay, tc.wh, tc.preload, true);
+      auto res_bad = demod_qhs_burst(iq_bad.data(), iq_bad.size(), off_mhz, fs, false, 2, preloads);
+      CHECK(res_bad.has_value() && !res_bad->crc_ok, "QHS 1-bit error rejected by CRC-32");
+    }
   }
-  auto res = demod_qhs_burst(iq40.data(), iq40.size(), off_mhz, fs, true, 2);
-  CHECK(res.has_value(), "Synthetic QHS-P6 2 Msps 8DPSK burst locked");
-  if (res) {
-    CHECK(res->phy == Phy::QHS_P6, "Synthetic QHS classified as QHS_P6");
-    CHECK(res->evm_pct < 18.0f, "Synthetic QHS-P6 EVM < 12%");
-    CHECK(std::abs(res->cfo_hz - cfo_hz) < 5000.0f, "Synthetic QHS-P6 CFO accurate within 5 kHz");
-    std::printf("[PASS] test_synthetic_qhs (phy=%s, bytes=%zu, cfo=%.1f/%.1f Hz, evm=%.1f%%)\n",
-                phy_name(res->phy), res->bytes.size(), res->cfo_hz, cfo_hz, res->evm_pct);
-  }
+  std::printf("[PASS] test_synthetic_qhs (all 5 modes P2/P3/P4/P5/P6 auto-detected + CRC-32 verified)\n");
 }
 
 
@@ -715,7 +841,7 @@ void test_bredr_sc_crypto() {
   uint8_t s1[4], s2[4], aco[8];
   bredr_sc_h5(lk, r1, r2, s1, s2, aco);
   uint8_t a1[6] = {0x11,0x22,0x33,0x44,0x55,0x66};
-  uint8_t a2[6] = {0x00,0x02,0x5B,0x00,0xFF,0x00};
+  uint8_t a2[6] = {0xAA,0xBB,0xCC,0xDD,0xEE,0xFF};
   auto kc = bredr_sc_h3(lk, a1, a2, aco);
   CHECK(kc[0] != 0 || kc[1] != 0, "BR/EDR SC h3 derived 128-bit session key Kc");
   std::printf("[PASS] test_bredr_sc_crypto\n");
@@ -725,7 +851,7 @@ void test_bredr_sc_crypto() {
 void test_dm1_fec23_whitening_order() {
   // Build a DM1 packet carrying plaintext LMP_au_rand (opcode=11, 17B payload)
   // BT Core Spec Vol 2 Part B §7.2 TX chain: CRC-16 -> Whiten(clk6, off=18) -> FEC 2/3
-  const uint32_t lap = 0xE2BB6Au;
+  const uint32_t lap = 0x445566u;
   const uint8_t  uap = 0x37u;
   const int      clk6 = 21;
 
@@ -807,6 +933,105 @@ void test_dm1_fec23_whitening_order() {
               ws_res.protocol.c_str(), ws_res.info.c_str());
 }
 
+
+void test_bredr_sc_h4_h5_h3_and_ccm() {
+  // Synthetic BR/EDR Secure Connections key derivation (h4 "btdk" -> h5 -> h3 "btak") + Vol 2 Part H §9.1 AES-CCM
+  const uint8_t lk_be[16] = {0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF,0xFE,0xDC,0xBA,0x98,0x76,0x54,0x32,0x10};
+  const uint8_t ac_be[6]  = {0x11,0x22,0x33,0x44,0x55,0x66};
+  const uint8_t ap_be[6]  = {0xAA,0xBB,0xCC,0xDD,0xEE,0xFF};
+  const uint8_t rc_ota[16]= {0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F};
+  const uint8_t rp_ota[16]= {0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2A,0x2B,0x2C,0x2D,0x2E,0x2F};
+
+  uint8_t sc_ota[4], sp_ota[4], aco_be[8], iv_le[8], kc_be[16];
+  bredr_sc_derive_kc(lk_be, ac_be, ap_be, rc_ota, rp_ota, sc_ota, sp_ota, aco_be, iv_le, kc_be);
+  for (int i = 0; i < 8; ++i) {
+    CHECK(iv_le[i] == aco_be[7 - i], "IV_le is byte-reversed ACO");
+  }
+
+  // Round-trip encrypt & decrypt for DM1 (LMP, dir=0) and 2-DH1 (L2CAP, dir=1)
+  const uint8_t lmp_pt[4] = {0x07, 0x11, 0x00, 0x01};
+  std::vector<uint8_t> ct, dec;
+  CHECK(bredr_ccm_encrypt(kc_be, iv_le, 0, false, 1, 3, 3, lmp_pt, sizeof(lmp_pt), ct), "BR/EDR CCM encrypt DM1");
+  CHECK(ct.size() == sizeof(lmp_pt) + 4, "BR/EDR CCM output includes 4B MIC");
+  CHECK(bredr_ccm_decrypt(kc_be, iv_le, 0, false, 1, 3, 3, ct.data(), ct.size(), dec), "BR/EDR CCM decrypt DM1");
+  CHECK(dec.size() == sizeof(lmp_pt) && std::memcmp(dec.data(), lmp_pt, sizeof(lmp_pt)) == 0, "DM1 plaintext exact match");
+  CHECK(!bredr_ccm_decrypt(kc_be, iv_le, 1, false, 1, 3, 3, ct.data(), ct.size(), dec), "Wrong counter rejected");
+  CHECK(!bredr_ccm_decrypt(kc_be, iv_le, 0, true, 1, 3, 3, ct.data(), ct.size(), dec), "Wrong direction rejected");
+  CHECK(!bredr_ccm_decrypt(kc_be, iv_le, 0, false, 1, 4, 3, ct.data(), ct.size(), dec), "Wrong ptype in B1 rejected");
+  ct[ct.size() - 1] ^= 0x01;
+  CHECK(!bredr_ccm_decrypt(kc_be, iv_le, 0, false, 1, 3, 3, ct.data(), ct.size(), dec), "Tampered MIC rejected");
+
+  const uint8_t l2_pt[12] = {0x08,0x00,0x01,0x00, 0x02,0x04,0x04,0x00, 0x03,0x00,0x02,0x01};
+  CHECK(bredr_ccm_encrypt(kc_be, iv_le, 9, true, 1, 4, 2, l2_pt, sizeof(l2_pt), ct), "BR/EDR CCM encrypt 2-DH1");
+  CHECK(bredr_ccm_decrypt(kc_be, iv_le, 9, true, 1, 4, 2, ct.data(), ct.size(), dec), "BR/EDR CCM decrypt 2-DH1");
+  CHECK(dec.size() == sizeof(l2_pt) && std::memcmp(dec.data(), l2_pt, sizeof(l2_pt)) == 0, "2-DH1 plaintext exact match");
+  std::printf("[PASS] test_bredr_sc_h4_h5_h3_and_ccm\n");
+}
+
+void test_classic_aes_ccm_4b_mic_crc() {
+  // Synthetic BR/EDR DM1 packet with 4-byte AES-CCM MIC + CRC-16 over (hdr + ciphertext + 4B MIC)
+  const uint32_t lap = 0x445566u;
+  const uint8_t  uap = 0x33u;
+  const int      clk6 = 17;
+  const uint8_t  kc[16] = {0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xA0,0xB0,0xC0,0xD0,0xE0,0xF0,0x01};
+  const uint8_t  iv[8]  = {0xA1,0xB2,0xC3,0xD4,0xE5,0xF6,0x07,0x18};
+  const uint8_t  pt[8]  = {0x04,0x00,0x01,0x00, 0x0A,0x01,0x00,0x00};
+
+  std::vector<uint8_t> ct_mic;
+  CHECK(bredr_ccm_encrypt(kc, iv, 3, true, 1, 3, 2, pt, sizeof(pt), ct_mic), "encrypt synthetic DM1");
+  CHECK(ct_mic.size() == 12, "8B ciphertext + 4B MIC");
+
+  // 1-byte DM1 payload header: LLID=2 (L2CAP Start), FLOW=1, LENGTH=8 (excludes 4B MIC!)
+  std::vector<uint8_t> bb_pay;
+  bb_pay.push_back(static_cast<uint8_t>((8u << 3) | (1u << 2) | 2u));
+  bb_pay.insert(bb_pay.end(), ct_mic.begin(), ct_mic.end());
+  auto cc = bt_compute_crc16(bb_pay.data(), bb_pay.size(), uap);
+  bb_pay.push_back(cc[0]);
+  bb_pay.push_back(cc[1]);
+
+  auto wh_pay = bt_dewhiten_payload(bb_pay.data(), bb_pay.size(), clk6, 18);
+  auto ota_pay = bt_encode_fec23(wh_pay.data(), wh_pay.size());
+
+  uint16_t hdr10 = uint16_t(1u | (3u << 3) | (1u << 7) | (1u << 8));
+  uint8_t hec = bt_compute_hec(hdr10, uap);
+  uint32_t hdr18_wh = bt_dewhiten_hdr18(uint32_t(hdr10) | (uint32_t(hec) << 10), clk6);
+
+  PhyPacket pp;
+  pp.phy = Phy::BR1M;
+  pp.t_start = 40000;
+  pp.t_end = 55000;
+  pp.rf_ch = 12;
+  pp.rssi_dbm = -45.0f;
+  pp.lap = lap;
+  pp.has_trailer = true;
+  for (int i = 0; i < 4; ++i) pp.raw_bits.push_back(0);
+  for (int i = 0; i < 18; ++i) {
+    uint8_t b = uint8_t((hdr18_wh >> i) & 1u);
+    pp.raw_bits.push_back(b); pp.raw_bits.push_back(b); pp.raw_bits.push_back(b);
+  }
+  for (uint8_t byte : ota_pay) {
+    for (int b = 0; b < 8; ++b) pp.raw_bits.push_back((byte >> b) & 1u);
+  }
+
+  Packet emitted;
+  bool got = false;
+  auto proto = make_protocol_layer([&](Packet&& p) { emitted = std::move(p); got = true; });
+  proto->set_time_base(40e6, 1700000000.0);
+  proto->add_bredr_lap(lap, uap);
+  proto->push(std::move(pp));
+
+  CHECK(got, "AES-CCM DM1 emitted by ProtocolLayer");
+  CHECK(emitted.crc_ok, "AES-CCM DM1 CRC-16 passed over hdr + ciphertext + 4B MIC");
+  CHECK(emitted.enc_state == EncState::Encrypted, "AES-CCM DM1 auto-detected as Encrypted");
+  CHECK(emitted.raw_cipher.size() == 12, "AES-CCM DM1 preserved full 8B ciphertext + 4B MIC");
+
+  std::vector<uint8_t> dec;
+  CHECK(bredr_ccm_decrypt(kc, iv, 3, true, 1, 3, 2, emitted.raw_cipher.data(), emitted.raw_cipher.size(), dec),
+        "Decrypted preserved raw_cipher with full 4B MIC");
+  CHECK(dec.size() == 8 && std::memcmp(dec.data(), pt, 8) == 0, "Decrypted payload exact match");
+  std::printf("[PASS] test_classic_aes_ccm_4b_mic_crc\n");
+}
+
 int main() {
   test_ble_crc24();
   test_classic_bch();
@@ -823,6 +1048,8 @@ int main() {
   test_synthetic_qhs();
   test_bredr_sc_crypto();
   test_dm1_fec23_whitening_order();
+  test_bredr_sc_h4_h5_h3_and_ccm();
+  test_classic_aes_ccm_4b_mic_crc();
   if (g_fails) {
     std::fprintf(stderr, "\n=== FAILED: %d checks ===\n", g_fails);
     return 1;

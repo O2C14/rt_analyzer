@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
   int msps = 80;
   int workers = 4;
   bool enable_ws = true;
+  bool apply_keys = false;
   float snr_db = 10.0f;
 
   for (int i = 1; i < argc; ++i) {
@@ -33,6 +34,7 @@ int main(int argc, char** argv) {
     else if (a == "--workers" && i + 1 < argc) workers = std::atoi(argv[++i]);
     else if (a == "--snr" && i + 1 < argc) snr_db = float(std::atof(argv[++i]));
     else if (a == "--no-ws") enable_ws = false;
+    else if (a == "--apply-keys") apply_keys = true;
     else if (a == "--pcapng" && i + 1 < argc) pcapng_out = argv[++i];
     else if (a == "--csv" && i + 1 < argc) csv_out = argv[++i];
   }
@@ -64,6 +66,11 @@ int main(int argc, char** argv) {
     eng.stop();
   } else {
     eng.wait_until_drained(60000);
+  }
+  if (apply_keys) {
+    auto rep = eng.apply_all_keys();
+    std::printf("[KEYS] %s\n", rep.note.c_str());
+    if (rep.redissected > 0) std::this_thread::sleep_for(std::chrono::milliseconds(500));
   }
   double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 

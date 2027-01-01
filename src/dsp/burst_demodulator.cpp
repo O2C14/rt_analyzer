@@ -159,8 +159,13 @@ class BurstDemodulatorImpl : public BurstDemodulator {
           if (cfg_.keep_diag) pp.diag = std::make_shared<PhyDiag>(std::move(mhdt->diag));
           out.push_back(std::move(pp));
         } else if (job.bw_bins >= 2 && job.bw_bins <= 5) {
-          // 5. Qualcomm QHS (QBHSL 2 Msps pi/4-DQPSK / 8DPSK) fallback
-          auto qhs = demod_qhs_burst(iq40, n, eff_off_mhz, eff_fs, cfg_.keep_diag, job.bw_bins);
+          // 5. Qualcomm QHS (QBHSL 2 Msps P2/P3/P4/P5/P6) with known piconet CRC-32 preloads
+          std::vector<uint32_t> qhs_preloads;
+          qhs_preloads.reserve(targets.bredr.size());
+          for (const auto& bt : targets.bredr) {
+            qhs_preloads.push_back(0x00FF0000u ^ (bt.lap & 0xFFFFFFu));
+          }
+          auto qhs = demod_qhs_burst(iq40, n, eff_off_mhz, eff_fs, cfg_.keep_diag, job.bw_bins, qhs_preloads);
           if (qhs) {
             if (out.size() > start_out) out.resize(start_out);
             PhyPacket pp;

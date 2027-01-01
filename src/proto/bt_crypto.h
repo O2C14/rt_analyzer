@@ -57,13 +57,33 @@ void bredr_e0_crypt(const uint8_t* kc_prime, size_t kc_len,
                     const uint8_t* in, size_t nbytes,
                     std::vector<uint8_t>& out);
 
-// Classic BR/EDR Secure Connections AES-CCM decryption + 4-byte MIC verification.
-//   key_be: 16-byte link encryption key (MSB-first).
-//   nonce13: 13-byte CCM nonce.
-//   aad: 1-byte AAD (LLID + PFLOW).
-bool bredr_ccm_decrypt(const uint8_t key_be[16], const uint8_t nonce13[13],
-                       uint8_t aad, const uint8_t* cipher_plus_mic, size_t len,
+// Classic BR/EDR Secure Connections AES-CCM (Bluetooth Core Spec Vol 2 Part H §9.1).
+// Builds the 13-byte ACL-U nonce:
+//   nonce[0..3] = pld_counter[31:0] (LE)
+//   nonce[4]    = (dir_p2c << 5) | (zero_len_cont << 4) | pld_counter[35:32]
+//   nonce[5..12]= iv_le[0..7] (LSB-first ACO)
+void bredr_ccm_build_nonce(const uint8_t iv_le[8], uint64_t pld_counter,
+                           bool dir_p2c, bool zero_len_cont, uint8_t nonce13[13]);
+
+// Classic BR/EDR ACL-U AES-CCM encryption (B1 omits 2-byte AAD length per Vol 2 Part H §9.1).
+bool bredr_ccm_encrypt(const uint8_t key_be[16], const uint8_t iv_le[8],
+                       uint64_t pld_counter, bool dir_p2c,
+                       uint8_t lt_addr, uint8_t ptype, uint8_t llid,
+                       const uint8_t* plaintext, size_t len,
+                       std::vector<uint8_t>& cipher_plus_mic_out);
+
+// Classic BR/EDR ACL-U AES-CCM decryption + 4-byte MIC verification (using IV + counter).
+bool bredr_ccm_decrypt(const uint8_t key_be[16], const uint8_t iv_le[8],
+                       uint64_t pld_counter, bool dir_p2c,
+                       uint8_t lt_addr, uint8_t ptype, uint8_t llid,
+                       const uint8_t* cipher_plus_mic, size_t len,
                        std::vector<uint8_t>& plaintext_out);
+
+// Classic BR/EDR ACL-U AES-CCM decryption with explicit 13-byte nonce.
+bool bredr_ccm_decrypt_nonce(const uint8_t key_be[16], const uint8_t nonce13[13],
+                             uint8_t lt_addr, uint8_t ptype, uint8_t llid,
+                             const uint8_t* cipher_plus_mic, size_t len,
+                             std::vector<uint8_t>& plaintext_out);
 
 
 // FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA-256.
@@ -82,6 +102,15 @@ void bredr_sc_h5(const uint8_t lk_be[16], const uint8_t r1_be[16], const uint8_t
 std::array<uint8_t, 16> bredr_sc_h3(const uint8_t lk_be[16],
                                     const uint8_t a1_be[6], const uint8_t a2_be[6],
                                     const uint8_t aco_be[8]);
+// Full BR/EDR SC derivation: h4(W,"btdk",A_C,A_P) -> h5(K_auth, R_C_be, R_P_be) -> h3(W,"btak",A_C,A_P,ACO).
+// Inputs r_c_ota and r_p_ota are 16-byte OTA LSB-first LMP_au_rand values.
+// Outputs sres_c_ota / sres_p_ota (4-byte OTA LSB-first), aco_be (8B MSB-first),
+// iv_le (8B LSB-first = reverse(aco_be)), and kc_be (16B MSB-first AES-128 key).
+void bredr_sc_derive_kc(const uint8_t lk_be[16],
+                        const uint8_t a_c_be[6], const uint8_t a_p_be[6],
+                        const uint8_t r_c_ota[16], const uint8_t r_p_ota[16],
+                        uint8_t sres_c_ota[4], uint8_t sres_p_ota[4],
+                        uint8_t aco_be[8], uint8_t iv_le[8], uint8_t kc_be[16]);
 
 // Utility helpers for hex strings (ignores spaces, ':', '-', "0x" prefix).
 bool hex_to_bytes(const std::string& hex, std::vector<uint8_t>& out);

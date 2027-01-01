@@ -65,6 +65,21 @@ bool Engine::start_with_source(std::unique_ptr<IqSource> src, std::string* err) 
   phy_pkts_.store(0);
   demod_fail_.store(0);
   jobs_dropped_.store(0);
+  // Seed known BR/EDR LAPs from saved KeyStore entries (enables QHS CRC-32 preload on QHS-only links)
+  for (const auto& k : key_store_.entries()) {
+    if (!k.enabled) continue;
+    if (k.type != KeyType::BredrLinkKey && k.type != KeyType::BredrAesCcm && k.type != KeyType::BredrE0Kc) continue;
+    std::vector<uint8_t> b;
+    if (hex_to_bytes(k.target, b)) {
+      if (b.size() == 6) {
+        uint32_t lap = (uint32_t(b[3]) << 16) | (uint32_t(b[4]) << 8) | uint32_t(b[5]);
+        proto_->add_bredr_lap(lap, int(b[2]));
+      } else if (b.size() == 3) {
+        uint32_t lap = (uint32_t(b[0]) << 16) | (uint32_t(b[1]) << 8) | uint32_t(b[2]);
+        proto_->add_bredr_lap(lap, -1);
+      }
+    }
+  }
   pkts_le_.store(0);
   pkts_le_ok_.store(0);
   pkts_bredr_.store(0);
@@ -158,6 +173,21 @@ void Engine::stop() {
 void Engine::clear() {
   store_.clear();
   proto_->reset();
+  // Seed known BR/EDR LAPs from saved KeyStore entries (enables QHS CRC-32 preload on QHS-only links)
+  for (const auto& k : key_store_.entries()) {
+    if (!k.enabled) continue;
+    if (k.type != KeyType::BredrLinkKey && k.type != KeyType::BredrAesCcm && k.type != KeyType::BredrE0Kc) continue;
+    std::vector<uint8_t> b;
+    if (hex_to_bytes(k.target, b)) {
+      if (b.size() == 6) {
+        uint32_t lap = (uint32_t(b[3]) << 16) | (uint32_t(b[4]) << 8) | uint32_t(b[5]);
+        proto_->add_bredr_lap(lap, int(b[2]));
+      } else if (b.size() == 3) {
+        uint32_t lap = (uint32_t(b[0]) << 16) | (uint32_t(b[1]) << 8) | uint32_t(b[2]);
+        proto_->add_bredr_lap(lap, -1);
+      }
+    }
+  }
   if (ws_ && ws_->running()) ws_->reset();
   pkts_le_.store(0);
   pkts_le_ok_.store(0);
@@ -325,6 +355,117 @@ DecryptReport Engine::apply_key_to_target(const KeyEntry& key) {
       }
     }
   } else if (key.type == KeyType::BredrE0Kc || key.type == KeyType::BredrAesCcm || key.type == KeyType::BredrLinkKey) {
+    struct BredrScSession {
+      bool valid = false;
+      std::array<uint8_t, 16> kc_be{};
+      std::array<uint8_t, 8>  iv_le{};
+      uint64_t cnt[2] = {0, 0};
+    };
+    std::unordered_map<uint32_t, BredrScSession> sc_sessions;
+
+    auto parse_mac6 = [](const std::string& s, std::array<uint8_t, 6>& out) -> bool {
+      std::vector<uint8_t> v;
+      if (!hex_to_bytes(s, v) || v.size() != 6) return false;
+      std::memcpy(out.data(), v.data(), 6);
+      return true;
+    };
+
+    // Collect candidate 6-byte BD_ADDRs (MSB-first) for BR/EDR SC (A_C, A_P) resolution
+    std::vector<std::array<uint8_t, 6>> known_macs;
+    auto push_mac_unique = [&](const std::array<uint8_t, 6>& m) {
+      for (const auto& e : known_macs) if (e == m) return;
+      known_macs.push_back(m);
+    };
+    {
+      std::array<uint8_t, 6> m{};
+      if (parse_mac6(key.target, m)) push_mac_unique(m);
+      if (key.bd_addr.size() == 6) {
+        std::memcpy(m.data(), key.bd_addr.data(), 6);
+        push_mac_unique(m);
+      }
+      for (const auto& other : key_store_.entries()) {
+        if (!other.enabled || other.type != KeyType::BredrLinkKey) continue;
+        if (other.key_bytes != key.key_bytes) continue;
+        if (parse_mac6(other.target, m)) push_mac_unique(m);
+        if (other.bd_addr.size() == 6) {
+          std::memcpy(m.data(), other.bd_addr.data(), 6);
+          push_mac_unique(m);
+        }
+      }
+      if (proto_) {
+        for (const auto& dev : proto_->devices()) {
+          if (parse_mac6(dev.addr, m)) push_mac_unique(m);
+        }
+      }
+    }
+
+    auto derive_sc_session = [&](uint32_t lap, BredrScSession& sess) {
+      if (sess.valid) return;
+      if (key.type == KeyType::BredrAesCcm && key.key_bytes.size() == 16 && key.iv_bytes.size() == 8) {
+        std::memcpy(sess.kc_be.data(), key.key_bytes.data(), 16);
+        std::memcpy(sess.iv_le.data(), key.iv_bytes.data(), 8);
+        sess.valid = true;
+        return;
+      }
+      if (key.type != KeyType::BredrLinkKey || key.key_bytes.size() != 16 || !proto_) return;
+      ProtocolLayer::BredrEncParams params;
+      if (!proto_->get_bredr_enc_params(lap, params) || !params.has_au_1 || !params.has_au_2) return;
+
+      // Identify A_C (matching lap) and candidate peer A_P addresses
+      std::vector<std::array<uint8_t, 6>> c_list, p_list;
+      for (const auto& m : known_macs) {
+        uint32_t mlap = (uint32_t(m[3]) << 16) | (uint32_t(m[4]) << 8) | uint32_t(m[5]);
+        if (mlap == (lap & 0xFFFFFFu)) c_list.push_back(m);
+        else p_list.push_back(m);
+      }
+      if (c_list.empty() || p_list.empty()) return;
+
+      struct Cand {
+        std::array<uint8_t, 16> kc{};
+        std::array<uint8_t, 8>  iv{};
+        bool sres_matched = false;
+      };
+      std::vector<Cand> cands;
+      for (const auto& ac : c_list) {
+        for (const auto& ap : p_list) {
+          for (int rev = 0; rev < 2; ++rev) {
+            uint8_t lk[16];
+            for (int i = 0; i < 16; ++i) lk[i] = key.key_bytes[size_t(rev ? (15 - i) : i)];
+            for (int rord = 0; rord < 2; ++rord) {
+              const uint8_t* rc = (rord == 0) ? params.au_rand_1.data() : params.au_rand_2.data();
+              const uint8_t* rp = (rord == 0) ? params.au_rand_2.data() : params.au_rand_1.data();
+              uint8_t sc_ota[4], sp_ota[4], aco_be[8], iv_le[8], kc_be[16];
+              bredr_sc_derive_kc(lk, ac.data(), ap.data(), rc, rp, sc_ota, sp_ota, aco_be, iv_le, kc_be);
+              bool sres_ok = false;
+              for (int si = 0; si < params.sres_count; ++si) {
+                if (std::memcmp(params.sres_ota[size_t(si)].data(), sc_ota, 4) == 0 ||
+                    std::memcmp(params.sres_ota[size_t(si)].data(), sp_ota, 4) == 0) {
+                  sres_ok = true;
+                  break;
+                }
+              }
+              Cand cd;
+              std::memcpy(cd.kc.data(), kc_be, 16);
+              std::memcpy(cd.iv.data(), iv_le, 8);
+              cd.sres_matched = sres_ok;
+              if (sres_ok) {
+                sess.kc_be = cd.kc;
+                sess.iv_le = cd.iv;
+                sess.valid = true;
+                return;
+              }
+              cands.push_back(cd);
+            }
+          }
+        }
+      }
+      if (!cands.empty()) {
+        sess.kc_be = cands[0].kc;
+        sess.iv_le = cands[0].iv;
+        sess.valid = true;
+      }
+    };
+
     for (auto pkt : snapshot) {
       if (pkt.kind != PktKind::BREDR) continue;
       if (!KeyStore::target_matches_bredr(key.target, pkt.lap, pkt.src, pkt.dst)) continue;
@@ -333,7 +474,12 @@ DecryptReport Engine::apply_key_to_target(const KeyEntry& key) {
       rep.matched++;
 
       bool ok = false;
+      bool mic_ok = false;
       std::vector<uint8_t> pt;
+      uint8_t lt_addr = static_cast<uint8_t>(pkt.bt_hdr18 & 0x07u);
+      uint8_t ptype   = static_cast<uint8_t>((pkt.bt_hdr18 >> 3) & 0x0Fu);
+      uint8_t llid    = static_cast<uint8_t>(pkt.llid & 0x03u);
+
       if (key.type == KeyType::BredrE0Kc) {
         uint8_t bd[6] = {};
         if (key.bd_addr.size() == 6) {
@@ -347,10 +493,10 @@ DecryptReport Engine::apply_key_to_target(const KeyEntry& key) {
         uint32_t clk26 = (pkt.clk6 >= 0) ? uint32_t(pkt.clk6 & 0x3F) : 0u;
         bredr_e0_crypt(key.key_bytes.data(), key.key_bytes.size(), bd, clk26,
                        pkt.raw_cipher.data(), pkt.raw_cipher.size(), pt);
-        // Verify Classic payload CRC-16 against reconstructed header + decrypted payload
         if (pkt.bytes.size() >= 7) {
+          bool is_edr = (pkt.phy == Phy::EDR2M || pkt.phy == Phy::EDR3M);
+          size_t hsz = (is_edr || ptype == 0xA || ptype == 0xB || ptype == 0xE || ptype == 0xF) ? 2 : 1;
           std::vector<uint8_t> bb_try;
-          size_t hsz = (pkt.bytes.size() >= 3 + 2 + pt.size() + 2) ? 2 : 1;
           bb_try.insert(bb_try.end(), pkt.bytes.begin() + 3, pkt.bytes.begin() + 3 + ptrdiff_t(hsz));
           bb_try.insert(bb_try.end(), pt.begin(), pt.end());
           auto cc = bt_compute_crc16(bb_try.data(), bb_try.size(), uint8_t(pkt.uap));
@@ -361,27 +507,30 @@ DecryptReport Engine::apply_key_to_target(const KeyEntry& key) {
           }
         }
       } else if (key.type == KeyType::BredrAesCcm && key.key_bytes.size() == 16 &&
-                 key.iv_bytes.size() == 13 && pkt.raw_cipher.size() >= 5) {
-        ok = bredr_ccm_decrypt(key.key_bytes.data(), key.iv_bytes.data(),
-                               uint8_t(pkt.llid & 0x03u),
-                               pkt.raw_cipher.data(), pkt.raw_cipher.size(), pt);
-      } else if (key.type == KeyType::BredrLinkKey && key.key_bytes.size() == 16 &&
-                 pkt.raw_cipher.size() >= 5) {
-        std::array<uint8_t, 16> au_m{}, au_s{}, en_r{};
-        if (proto_ && proto_->get_bredr_enc_params(pkt.lap, au_m, au_s, en_r)) {
-          uint8_t a1[6] = {}, a2[6] = {};
-          if (key.bd_addr.size() == 6) std::memcpy(a2, key.bd_addr.data(), 6);
-          // Try both normal and byte-reversed LinkKey (Android bt_config.conf endianness)
-          for (int rev = 0; rev < 2 && !ok; ++rev) {
-            uint8_t lk[16];
-            for (int i = 0; i < 16; ++i) lk[i] = key.key_bytes[size_t(rev ? (15 - i) : i)];
-            uint8_t s1[4], s2[4], aco[8];
-            bredr_sc_h5(lk, au_m.data(), au_s.data(), s1, s2, aco);
-            auto kc = bredr_sc_h3(lk, a1, a2, aco);
-            uint8_t nonce[13] = {};
-            std::memcpy(nonce + 5, en_r.data(), 8);
-            ok = bredr_ccm_decrypt(kc.data(), nonce, uint8_t(pkt.llid & 0x03u),
-                                   pkt.raw_cipher.data(), pkt.raw_cipher.size(), pt);
+                 key.iv_bytes.size() == 13 && pkt.raw_cipher.size() >= 4) {
+        ok = bredr_ccm_decrypt_nonce(key.key_bytes.data(), key.iv_bytes.data(),
+                                     lt_addr, ptype, llid,
+                                     pkt.raw_cipher.data(), pkt.raw_cipher.size(), pt);
+        mic_ok = ok;
+      } else if ((key.type == KeyType::BredrLinkKey ||
+                  (key.type == KeyType::BredrAesCcm && key.iv_bytes.size() == 8)) &&
+                 key.key_bytes.size() == 16 && pkt.raw_cipher.size() >= 4) {
+        auto& sess = sc_sessions[pkt.lap & 0xFFFFFFu];
+        derive_sc_session(pkt.lap, sess);
+        if (sess.valid) {
+          for (int d = 0; d < 2 && !ok; ++d) {
+            uint64_t lo = (sess.cnt[d] >= 2) ? (sess.cnt[d] - 2) : 0;
+            uint64_t hi = sess.cnt[d] + 64;
+            for (uint64_t c = lo; c <= hi; ++c) {
+              if (bredr_ccm_decrypt(sess.kc_be.data(), sess.iv_le.data(), c, (d == 1),
+                                    lt_addr, ptype, llid,
+                                    pkt.raw_cipher.data(), pkt.raw_cipher.size(), pt)) {
+                sess.cnt[d] = c + 1;
+                ok = true;
+                mic_ok = true;
+                break;
+              }
+            }
           }
         }
       }
@@ -392,7 +541,12 @@ DecryptReport Engine::apply_key_to_target(const KeyEntry& key) {
       }
 
       // Rebuild bb_payload = [pay_hdr(1 or 2B), pt, crc16(2B)]
-      size_t hsz = (pkt.bytes.size() >= 3 + 2 + pt.size() + 2) ? 2 : 1;
+      bool is_edr = (pkt.phy == Phy::EDR2M || pkt.phy == Phy::EDR3M);
+      size_t hsz = (is_edr || ptype == 0xA || ptype == 0xB || ptype == 0xE || ptype == 0xF) ? 2 : 1;
+      if (pkt.bytes.size() < 3 + hsz) {
+        rep.failed++;
+        continue;
+      }
       std::vector<uint8_t> bb_pay;
       bb_pay.insert(bb_pay.end(), pkt.bytes.begin() + 3, pkt.bytes.begin() + 3 + ptrdiff_t(hsz));
       bb_pay.insert(bb_pay.end(), pt.begin(), pt.end());
@@ -412,7 +566,7 @@ DecryptReport Engine::apply_key_to_target(const KeyEntry& key) {
       pkt.pcap_data = build_dlt255(pkt.rf_ch, pkt.rssi_dbm, pkt.phy, pkt.lap, pkt.uap,
                                    pkt.bt_hdr18, true, pkt.bt_hec_ok, true, true,
                                    true, 0, bb_pay, /*payload_plaintext=*/true,
-                                   /*mic_ok=*/(key.type == KeyType::BredrAesCcm));
+                                   /*mic_ok=*/mic_ok);
       if (store_.update_packet(pkt.id, pkt)) {
         rep.decrypted++;
         if (ws_) {

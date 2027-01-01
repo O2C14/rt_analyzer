@@ -175,6 +175,7 @@ struct BrDecoded {
   bool     hec_ok = false;
   bool     crc_checked = false;
   bool     crc_ok = false;
+  bool     has_aes_mic = false;
   int      fec_corrected = 0;
   uint8_t  llid = 0;
   int      pay_len = 0;
@@ -202,9 +203,11 @@ struct PiconetState {
   bool     enc_started = false;
   int      crc_fail_streak = 0;
   bool     has_au_m = false, has_au_s = false, has_en_rand = false;
+  int      sres_count = 0;
   std::array<uint8_t, 16> au_rand_m{};
   std::array<uint8_t, 16> au_rand_s{};
   std::array<uint8_t, 16> en_rand{};
+  std::array<std::array<uint8_t, 4>, 2> sres_ota{};
 
   int slot_index(double ts_us) const {
     return int(std::llround((ts_us - t0_us) / 625.0));
@@ -257,8 +260,20 @@ std::optional<BrDecoded> try_decode_classic(uint32_t hdr18_raw, const std::vecto
         auto cc = bt_compute_crc16(dewh.data(), size_t(2 + plen), uap);
         d.crc_checked = true;
         d.crc_ok = (cc[0] == dewh[size_t(2 + plen)] && cc[1] == dewh[size_t(3 + plen)]);
-        d.payload.assign(dewh.begin() + 2, dewh.begin() + 2 + plen);
-        d.bb_payload.assign(dewh.begin(), dewh.begin() + 4 + plen);
+        if (!d.crc_ok && size_t(2 + plen + 6) <= dewh.size()) {
+          // BR/EDR SC AES-CCM: LENGTH excludes 4-byte MIC; CRC-16 covers hdr + ciphertext + 4B MIC
+          auto cc_mic = bt_compute_crc16(dewh.data(), size_t(2 + plen + 4), uap);
+          if (cc_mic[0] == dewh[size_t(2 + plen + 4)] && cc_mic[1] == dewh[size_t(2 + plen + 5)]) {
+            d.crc_ok = true;
+            d.has_aes_mic = true;
+            d.payload.assign(dewh.begin() + 2, dewh.begin() + 2 + plen + 4);
+            d.bb_payload.assign(dewh.begin(), dewh.begin() + 2 + plen + 6);
+          }
+        }
+        if (!d.has_aes_mic) {
+          d.payload.assign(dewh.begin() + 2, dewh.begin() + 2 + plen);
+          d.bb_payload.assign(dewh.begin(), dewh.begin() + 4 + plen);
+        }
       } else {
         d.payload.assign(dewh.begin() + 2, dewh.end());
         d.bb_payload = std::move(dewh);
@@ -298,8 +313,20 @@ std::optional<BrDecoded> try_decode_classic(uint32_t hdr18_raw, const std::vecto
         auto cc = bt_compute_crc16(dewh.data(), hsz + size_t(plen), uap);
         d.crc_checked = true;
         d.crc_ok = (cc[0] == dewh[hsz + size_t(plen)] && cc[1] == dewh[hsz + size_t(plen) + 1]);
-        d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.begin() + ptrdiff_t(hsz + size_t(plen)));
-        d.bb_payload.assign(dewh.begin(), dewh.begin() + ptrdiff_t(hsz + size_t(plen) + 2));
+        if (!d.crc_ok && hsz + size_t(plen) + 6 <= dewh.size()) {
+          // BR/EDR SC AES-CCM: LENGTH excludes 4-byte MIC; CRC-16 covers hdr + ciphertext + 4B MIC
+          auto cc_mic = bt_compute_crc16(dewh.data(), hsz + size_t(plen) + 4, uap);
+          if (cc_mic[0] == dewh[hsz + size_t(plen) + 4] && cc_mic[1] == dewh[hsz + size_t(plen) + 5]) {
+            d.crc_ok = true;
+            d.has_aes_mic = true;
+            d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.begin() + ptrdiff_t(hsz + size_t(plen) + 4));
+            d.bb_payload.assign(dewh.begin(), dewh.begin() + ptrdiff_t(hsz + size_t(plen) + 6));
+          }
+        }
+        if (!d.has_aes_mic) {
+          d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.begin() + ptrdiff_t(hsz + size_t(plen)));
+          d.bb_payload.assign(dewh.begin(), dewh.begin() + ptrdiff_t(hsz + size_t(plen) + 2));
+        }
       } else {
         d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.end());
         d.bb_payload = std::move(dewh);
@@ -388,15 +415,20 @@ class ProtocolLayerImpl : public ProtocolLayer {
     return true;
   }
 
-  bool get_bredr_enc_params(uint32_t lap, std::array<uint8_t, 16>& au_rand_m,
-                            std::array<uint8_t, 16>& au_rand_s,
-                            std::array<uint8_t, 16>& en_rand) const override {
+  bool get_bredr_enc_params(uint32_t lap, BredrEncParams& out) const override {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = piconets_.find(lap & 0xFFFFFFu);
-    if (it == piconets_.end() || !it->second.has_en_rand) return false;
-    au_rand_m = it->second.au_rand_m;
-    au_rand_s = it->second.au_rand_s;
-    en_rand = it->second.en_rand;
+    if (it == piconets_.end()) return false;
+    const auto& st = it->second;
+    if (!(st.has_au_m && st.has_au_s) && !st.has_en_rand) return false;
+    out.has_au_1 = st.has_au_m;
+    out.has_au_2 = st.has_au_s;
+    out.has_en_rand = st.has_en_rand;
+    out.sres_count = st.sres_count;
+    out.au_rand_1 = st.au_rand_m;
+    out.au_rand_2 = st.au_rand_s;
+    out.en_rand = st.en_rand;
+    out.sres_ota = st.sres_ota;
     return true;
   }
 
@@ -787,17 +819,18 @@ class ProtocolLayerImpl : public ProtocolLayer {
       pkt.dlt = 255;
       pkt.diag = std::move(p.diag);
       pkt.type_name = phy_name(p.phy);
-      pkt.crc_ok = true;  // PHY-locked 2 Msps PSK burst (low EVM)
-      pkt.status = PktStatus::Ok;
+      pkt.crc_ok = p.crc_ok;
+      pkt.status = p.crc_ok ? PktStatus::Ok : PktStatus::CrcError;
       pkt.enc_state = EncState::Encrypted;
       pkt.bytes = std::move(p.edr_bits);
       pkt.raw_cipher = pkt.bytes;
       char sbuf[128];
-      std::snprintf(sbuf, sizeof(sbuf), "%s %zuB EVM=%.1f%% CFO=%.1fkHz",
-                    pkt.type_name.c_str(), pkt.bytes.size(), pkt.evm_pct, pkt.cfo_hz * 1e-3f);
+      std::snprintf(sbuf, sizeof(sbuf), "%s %zuB EVM=%.1f%% CFO=%.1fkHz [%s]",
+                    pkt.type_name.c_str(), pkt.bytes.size(), pkt.evm_pct, pkt.cfo_hz * 1e-3f,
+                    p.crc_ok ? "CRC OK" : "Sync OK");
       pkt.summary = sbuf;
       pkt.pcap_data = build_dlt255(p.rf_ch, p.rssi_dbm, Phy::EDR3M, 0, -1, 0,
-                                   false, false, false, false, true, 0, pkt.bytes, false, false);
+                                   false, true, true, p.crc_ok, true, 0, pkt.bytes, false, false);
       if (cb_) cb_(std::move(pkt));
       return;
     }
@@ -1067,7 +1100,17 @@ class ProtocolLayerImpl : public ProtocolLayer {
         std::lock_guard<std::mutex> lk(mtx_);
         auto pit = piconets_.find(lap);
         PiconetState* pst = (pit != piconets_.end()) ? &pit->second : nullptr;
-        if (!decoded->is_acl || decoded->pay_len == 0 || decoded->fhs) {
+        if (decoded->has_aes_mic) {
+          // CRC-16 matched at +plen+4: unambiguously BR/EDR SC AES-CCM encrypted (with 4-byte MIC)
+          pkt.enc_state = EncState::Encrypted;
+          pkt.raw_cipher = decoded->payload;
+          payload_plaintext = false;
+          if (pst) {
+            pst->crc_fail_streak = 0;
+            pst->enc_started = true;
+            pst->enc_state = EncState::Encrypted;
+          }
+        } else if (!decoded->is_acl || decoded->pay_len == 0 || decoded->fhs) {
           pkt.enc_state = EncState::Plaintext;
           payload_plaintext = true;
         } else if (decoded->crc_checked && decoded->crc_ok) {
@@ -1076,7 +1119,12 @@ class ProtocolLayerImpl : public ProtocolLayer {
           if (decoded->llid == 3 && !decoded->payload.empty()) {
             uint8_t lmp_op = static_cast<uint8_t>(decoded->payload[0] >> 1);
             if (lmp_op == 11 && pst && decoded->payload.size() >= 17) {
-              // LMP_au_rand (16B random number)
+              // LMP_au_rand (16B random number in OTA LSB-first order)
+              if (pst->has_au_m && pst->has_au_s && !pst->enc_started) {
+                pst->has_au_m = false;
+                pst->has_au_s = false;
+                pst->sres_count = 0;
+              }
               if (!pst->has_au_m) {
                 std::memcpy(pst->au_rand_m.data(), decoded->payload.data() + 1, 16);
                 pst->has_au_m = true;
@@ -1084,8 +1132,14 @@ class ProtocolLayerImpl : public ProtocolLayer {
                 std::memcpy(pst->au_rand_s.data(), decoded->payload.data() + 1, 16);
                 pst->has_au_s = true;
               }
-            }
-            if (lmp_op == 17 && pst) {
+            } else if (lmp_op == 12 && pst && decoded->payload.size() >= 5) {
+              // LMP_sres (4B response in OTA LSB-first order)
+              if (pst->sres_count < 2) {
+                std::memcpy(pst->sres_ota[size_t(pst->sres_count)].data(),
+                            decoded->payload.data() + 1, 4);
+                pst->sres_count++;
+              }
+            } else if (lmp_op == 17 && pst) {
               // LMP_start_encryption_req: next ACL/LMP packets will be encrypted
               if (decoded->payload.size() >= 17) {
                 std::memcpy(pst->en_rand.data(), decoded->payload.data() + 1, 16);
@@ -1093,6 +1147,10 @@ class ProtocolLayerImpl : public ProtocolLayer {
               }
               pst->enc_started = true;
               pst->enc_state = EncState::Encrypted;
+            } else if ((lmp_op == 18 || (lmp_op == 3 && decoded->payload.size() >= 2 && decoded->payload[1] == 18)) && pst) {
+              // LMP_stop_encryption_req or LMP_accepted(LMP_stop_encryption_req)
+              pst->enc_started = false;
+              enc_now = false;
             }
             if (!enc_now) {
               pkt.enc_state = EncState::Plaintext;
