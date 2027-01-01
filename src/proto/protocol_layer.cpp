@@ -201,6 +201,10 @@ struct PiconetState {
   EncState enc_state = EncState::Unknown;
   bool     enc_started = false;
   int      crc_fail_streak = 0;
+  bool     has_au_m = false, has_au_s = false, has_en_rand = false;
+  std::array<uint8_t, 16> au_rand_m{};
+  std::array<uint8_t, 16> au_rand_s{};
+  std::array<uint8_t, 16> en_rand{};
 
   int slot_index(double ts_us) const {
     return int(std::llround((ts_us - t0_us) / 625.0));
@@ -377,6 +381,18 @@ class ProtocolLayerImpl : public ProtocolLayer {
     if (it == le_conns_.end() || !(it->second.has_skdm && it->second.has_skds)) return false;
     skd_out = it->second.skd;
     iv_out = it->second.iv;
+    return true;
+  }
+
+  bool get_bredr_enc_params(uint32_t lap, std::array<uint8_t, 16>& au_rand_m,
+                            std::array<uint8_t, 16>& au_rand_s,
+                            std::array<uint8_t, 16>& en_rand) const override {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = piconets_.find(lap & 0xFFFFFFu);
+    if (it == piconets_.end() || !it->second.has_en_rand) return false;
+    au_rand_m = it->second.au_rand_m;
+    au_rand_s = it->second.au_rand_s;
+    en_rand = it->second.en_rand;
     return true;
   }
 
@@ -1055,8 +1071,22 @@ class ProtocolLayerImpl : public ProtocolLayer {
           bool enc_now = (pst && pst->enc_started);
           if (decoded->llid == 3 && !decoded->payload.empty()) {
             uint8_t lmp_op = static_cast<uint8_t>(decoded->payload[0] >> 1);
+            if (lmp_op == 11 && pst && decoded->payload.size() >= 17) {
+              // LMP_au_rand (16B random number)
+              if (!pst->has_au_m) {
+                std::memcpy(pst->au_rand_m.data(), decoded->payload.data() + 1, 16);
+                pst->has_au_m = true;
+              } else {
+                std::memcpy(pst->au_rand_s.data(), decoded->payload.data() + 1, 16);
+                pst->has_au_s = true;
+              }
+            }
             if (lmp_op == 17 && pst) {
               // LMP_start_encryption_req: next ACL/LMP packets will be encrypted
+              if (decoded->payload.size() >= 17) {
+                std::memcpy(pst->en_rand.data(), decoded->payload.data() + 1, 16);
+                pst->has_en_rand = true;
+              }
               pst->enc_started = true;
               pst->enc_state = EncState::Encrypted;
             }

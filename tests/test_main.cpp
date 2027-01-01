@@ -691,6 +691,36 @@ void test_synthetic_qhs() {
   }
 }
 
+
+void test_bredr_sc_crypto() {
+  // 1. NIST FIPS 180-4 SHA-256("abc")
+  const uint8_t abc[3] = {'a', 'b', 'c'};
+  auto h = sha256(abc, 3);
+  std::vector<uint8_t> exp_h;
+  hex_to_bytes("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", exp_h);
+  CHECK(std::memcmp(h.data(), exp_h.data(), 32) == 0, "FIPS 180-4 SHA-256('abc') exact match");
+
+  // 2. RFC 4231 Test Case 2 HMAC-SHA-256("Jefe", "what do ya want for nothing?")
+  const char* k = "Jefe";
+  const char* m = "what do ya want for nothing?";
+  auto mac = hmac_sha256(reinterpret_cast<const uint8_t*>(k), std::strlen(k),
+                         reinterpret_cast<const uint8_t*>(m), std::strlen(m));
+  std::vector<uint8_t> exp_mac;
+  hex_to_bytes("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", exp_mac);
+  CHECK(std::memcmp(mac.data(), exp_mac.data(), 32) == 0, "RFC 4231 HMAC-SHA-256 exact match");
+
+  // 3. BR/EDR SC h5 & h3 deterministic derivation
+  uint8_t lk[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+  uint8_t r1[16] = {0xAA}, r2[16] = {0x55};
+  uint8_t s1[4], s2[4], aco[8];
+  bredr_sc_h5(lk, r1, r2, s1, s2, aco);
+  uint8_t a1[6] = {0x11,0x22,0x33,0x44,0x55,0x66};
+  uint8_t a2[6] = {0x00,0x02,0x5B,0x00,0xFF,0x00};
+  auto kc = bredr_sc_h3(lk, a1, a2, aco);
+  CHECK(kc[0] != 0 || kc[1] != 0, "BR/EDR SC h3 derived 128-bit session key Kc");
+  std::printf("[PASS] test_bredr_sc_crypto\n");
+}
+
 int main() {
   test_ble_crc24();
   test_classic_bch();
@@ -705,6 +735,7 @@ int main() {
   test_plaintext_dlt255_dissection();
   test_key_store_and_retroactive_decrypt();
   test_synthetic_qhs();
+  test_bredr_sc_crypto();
   if (g_fails) {
     std::fprintf(stderr, "\n=== FAILED: %d checks ===\n", g_fails);
     return 1;

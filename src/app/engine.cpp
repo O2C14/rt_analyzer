@@ -324,7 +324,7 @@ DecryptReport Engine::apply_key_to_target(const KeyEntry& key) {
         }
       }
     }
-  } else if (key.type == KeyType::BredrE0Kc || key.type == KeyType::BredrAesCcm) {
+  } else if (key.type == KeyType::BredrE0Kc || key.type == KeyType::BredrAesCcm || key.type == KeyType::BredrLinkKey) {
     for (auto pkt : snapshot) {
       if (pkt.kind != PktKind::BREDR) continue;
       if (!KeyStore::target_matches_bredr(key.target, pkt.lap, pkt.src, pkt.dst)) continue;
@@ -365,6 +365,25 @@ DecryptReport Engine::apply_key_to_target(const KeyEntry& key) {
         ok = bredr_ccm_decrypt(key.key_bytes.data(), key.iv_bytes.data(),
                                uint8_t(pkt.llid & 0x03u),
                                pkt.raw_cipher.data(), pkt.raw_cipher.size(), pt);
+      } else if (key.type == KeyType::BredrLinkKey && key.key_bytes.size() == 16 &&
+                 pkt.raw_cipher.size() >= 5) {
+        std::array<uint8_t, 16> au_m{}, au_s{}, en_r{};
+        if (proto_ && proto_->get_bredr_enc_params(pkt.lap, au_m, au_s, en_r)) {
+          uint8_t a1[6] = {}, a2[6] = {};
+          if (key.bd_addr.size() == 6) std::memcpy(a2, key.bd_addr.data(), 6);
+          // Try both normal and byte-reversed LinkKey (Android bt_config.conf endianness)
+          for (int rev = 0; rev < 2 && !ok; ++rev) {
+            uint8_t lk[16];
+            for (int i = 0; i < 16; ++i) lk[i] = key.key_bytes[size_t(rev ? (15 - i) : i)];
+            uint8_t s1[4], s2[4], aco[8];
+            bredr_sc_h5(lk, au_m.data(), au_s.data(), s1, s2, aco);
+            auto kc = bredr_sc_h3(lk, a1, a2, aco);
+            uint8_t nonce[13] = {};
+            std::memcpy(nonce + 5, en_r.data(), 8);
+            ok = bredr_ccm_decrypt(kc.data(), nonce, uint8_t(pkt.llid & 0x03u),
+                                   pkt.raw_cipher.data(), pkt.raw_cipher.size(), pt);
+          }
+        }
       }
 
       if (!ok) {

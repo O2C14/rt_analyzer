@@ -15,6 +15,7 @@ const char* key_type_name(KeyType t) {
     case KeyType::BleSkIv:     return "BLE_SK_IV";
     case KeyType::BredrE0Kc:   return "BREDR_E0";
     case KeyType::BredrAesCcm: return "BREDR_AES_CCM";
+    case KeyType::BredrLinkKey: return "BREDR_LK";
     default:                   return "BLE_LTK";
   }
 }
@@ -23,6 +24,7 @@ KeyType key_type_from_name(const std::string& s) {
   if (s == "BLE_SK_IV")     return KeyType::BleSkIv;
   if (s == "BREDR_E0")      return KeyType::BredrE0Kc;
   if (s == "BREDR_AES_CCM") return KeyType::BredrAesCcm;
+  if (s == "BREDR_LK")      return KeyType::BredrLinkKey;
   return KeyType::BleLtk;
 }
 

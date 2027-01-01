@@ -65,6 +65,24 @@ bool bredr_ccm_decrypt(const uint8_t key_be[16], const uint8_t nonce13[13],
                        uint8_t aad, const uint8_t* cipher_plus_mic, size_t len,
                        std::vector<uint8_t>& plaintext_out);
 
+
+// FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA-256.
+std::array<uint8_t, 32> sha256(const uint8_t* data, size_t len);
+std::array<uint8_t, 32> hmac_sha256(const uint8_t* key, size_t key_len,
+                                    const uint8_t* msg, size_t msg_len);
+
+// Bluetooth Core Spec Vol 2 Part H §7.7 BR/EDR Secure Connections key derivation:
+//   h4(W, keyID, A1, A2) -> 16-byte device auth key
+std::array<uint8_t, 16> bredr_sc_h4(const uint8_t lk_be[16], const uint8_t key_id[4],
+                                    const uint8_t a1_be[6], const uint8_t a2_be[6]);
+//   h5(S, R1, R2) -> SRES1(4B), SRES2(4B), ACO(8B)
+void bredr_sc_h5(const uint8_t lk_be[16], const uint8_t r1_be[16], const uint8_t r2_be[16],
+                 uint8_t sres1_out[4], uint8_t sres2_out[4], uint8_t aco_out[8]);
+//   h3(W, "btak", A1, A2, ACO) -> 16-byte AES-CCM session key Kc (MSB-first)
+std::array<uint8_t, 16> bredr_sc_h3(const uint8_t lk_be[16],
+                                    const uint8_t a1_be[6], const uint8_t a2_be[6],
+                                    const uint8_t aco_be[8]);
+
 // Utility helpers for hex strings (ignores spaces, ':', '-', "0x" prefix).
 bool hex_to_bytes(const std::string& hex, std::vector<uint8_t>& out);
 std::string bytes_to_hex(const uint8_t* data, size_t len, bool uppercase = true);

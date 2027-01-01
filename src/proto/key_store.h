@@ -12,7 +12,8 @@ enum class KeyType : uint8_t {
   BleLtk = 0,       // 16-byte BLE Long Term Key (MSB-first; derives SK via captured SKD)
   BleSkIv = 1,      // 16-byte BLE Session Key (MSB-first) + 8-byte IV (OTA order)
   BredrE0Kc = 2,    // 1..16-byte Classic BR/EDR E0 encryption key Kc'
-  BredrAesCcm = 3   // 16-byte Classic BR/EDR Secure Connections AES-CCM key
+  BredrAesCcm = 3,  // 16-byte Classic BR/EDR Secure Connections AES-CCM session key
+  BredrLinkKey = 4  // 16-byte Classic BR/EDR Link Key (derives SC Kc via h3/h5)
 };
 
 const char* key_type_name(KeyType t);

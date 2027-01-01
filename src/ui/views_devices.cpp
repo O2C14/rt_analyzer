@@ -169,9 +169,9 @@ void draw_devices_window(Engine& eng, UiState& st) {
       }
 
       ImGui::Separator();
-      const char* ktypes[] = {"BLE_LTK (16B)", "BLE_SK_IV (16B+8B)", "BREDR_E0 (Kc')", "BREDR_AES_CCM (16B+13B)"};
+      const char* ktypes[] = {"BLE_LTK (16B)", "BLE_SK_IV (16B+8B)", "BREDR_E0 (Kc')", "BREDR_AES_CCM (16B+13B)", "BREDR_LK (16B)"};
       ImGui::SetNextItemWidth(155);
-      ImGui::Combo("Type##kt", &st.key_type_idx, ktypes, 4);
+      ImGui::Combo("Type##kt", &st.key_type_idx, ktypes, 5);
       ImGui::SameLine();
       ImGui::SetNextItemWidth(115);
       ImGui::InputTextWithHint("##ktgt", "0xAA/LAP/MAC/*", st.key_target, sizeof(st.key_target));

@@ -59,6 +59,11 @@ class ProtocolLayer {
                                  std::array<uint8_t, 8>& iv_out) const {
     (void)aa; (void)skd_out; (void)iv_out; return false;
   }
+  virtual bool get_bredr_enc_params(uint32_t lap, std::array<uint8_t, 16>& au_rand_m,
+                                    std::array<uint8_t, 16>& au_rand_s,
+                                    std::array<uint8_t, 16>& en_rand) const {
+    (void)lap; (void)au_rand_m; (void)au_rand_s; (void)en_rand; return false;
+  }
   virtual void reset() = 0;
 };
 std::unique_ptr<ProtocolLayer> make_protocol_layer(ProtocolLayer::PacketCb cb);
