@@ -245,7 +245,7 @@ class BurstDetectorImpl : public BurstDetector {
       //      collapse to its single power-weighted center bin so we emit ONE BurstJob per burst!
       int max_contig = 0, cur_contig = 0;
       std::fill(cand.begin(), cand.end(), 0);
-      std::array<uint8_t, 64> bin_bw{};
+      std::array<uint8_t, 96> bin_bw{};
       auto close_block = [&](int s_end, int len) {
         int s_beg = s_end - len;
         if (len >= 12) {
@@ -273,7 +273,7 @@ class BurstDetectorImpl : public BurstDetector {
           for (int k = s_beg; k < s_end; ++k) bin_bw[size_t(k)] = uint8_t(len);
         }
       };
-      for (int s = 1; s < nfft_ - 1; ++s) {
+      for (int s = 0; s < nfft_; ++s) {
         float snr = rp[s] / nf_val_[size_t(s)];
         if (snr >= snr_lin) {
           ++cur_contig;
@@ -284,27 +284,29 @@ class BurstDetectorImpl : public BurstDetector {
           cur_contig = 0;
         }
       }
-      if (cur_contig > 0) close_block(nfft_ - 1, cur_contig);
+      if (cur_contig > 0) close_block(nfft_, cur_contig);
       bool is_wideband_row = (max_contig >= 12);
 
-      for (int s = 1; s < nfft_ - 1; ++s) {
+      for (int s = 0; s < nfft_; ++s) {
         if (!cand[size_t(s)]) continue;
         if (cand[size_t(s)] == 2) continue;  // already collapsed mHDT center bin
-        if (rp[s] < 0.35f * rp[s - 1] || rp[s] < 0.35f * rp[s + 1]) {
+        int s_prev = (s == 0) ? (nfft_ - 1) : (s - 1);
+        int s_next = (s + 1 == nfft_) ? 0 : (s + 1);
+        if (rp[s] < 0.35f * rp[s_prev] || rp[s] < 0.35f * rp[s_next]) {
           cand[size_t(s)] = 0;
           continue;
         }
         float nb_max = 0.0f;
-        int s_lo = std::max(1, s - 3);
-        int s_hi = std::min(nfft_ - 2, s + 3);
-        for (int k = s_lo; k <= s_hi; ++k) {
-          if (k != s && rp[k] > nb_max) nb_max = rp[k];
+        for (int dk = -3; dk <= 3; ++dk) {
+          if (dk == 0) continue;
+          int k = (s + dk + nfft_) % nfft_;
+          if (rp[k] > nb_max) nb_max = rp[k];
         }
         if (rp[s] < 0.0631f * nb_max) cand[size_t(s)] = 0;  // -12 dB relative to strong neighbor within +-3 MHz
       }
 
-      // Update per-bin burst state machine (skip bin 0 = -20 MHz Nyquist edge)
-      for (int s = 1; s < nfft_ - 1; ++s) {
+      // Update per-bin burst state machine (all bins 0..nfft_-1; at 80 MSps LO=2442, bin 0 = -40 MHz = 2402 MHz Ch37)
+      for (int s = 0; s < nfft_; ++s) {
         auto& bs = bins_[size_t(s)];
         int off_mhz = s - half;
         int bt_ch = (lo + off_mhz) - 2402;
