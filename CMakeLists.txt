@@ -50,6 +50,7 @@ add_library(rta_core STATIC
   src/dsp/burst_detector.cpp
   src/dsp/demod_gfsk.cpp
   src/dsp/demod_edr.cpp
+  src/dsp/demod_mhdt.cpp
   src/dsp/burst_demodulator.cpp
   src/proto/bt_crc_whiten.cpp
   src/proto/pcapng_writer.cpp

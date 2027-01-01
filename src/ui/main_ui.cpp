@@ -142,8 +142,8 @@ int main(int argc, char** argv) {
     if (!screenshot_path.empty() && !auto_selected && eng.store().count() > 80) {
       eng.store().with_read_lock([&](const std::vector<rta::PacketEntry>& pkts) {
         for (const auto& e : pkts) {
-          if (e.has_ws && e.pkt.crc_ok &&
-              (e.pkt.phy == rta::Phy::EDR3M || e.ws.protocol == "ATT")) {
+          if (e.pkt.crc_ok &&
+              (rta::phy_is_mhdt(e.pkt.phy) || (e.has_ws && (e.pkt.phy == rta::Phy::EDR3M || e.ws.protocol == "ATT")))) {
             st.selected_id = e.pkt.id;
             st.m1_id = e.pkt.id;
             st.has_m1 = true;

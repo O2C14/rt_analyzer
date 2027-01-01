@@ -16,11 +16,13 @@ namespace rta {
 enum class Phy : uint8_t {
   LE1M = 0, LE2M = 1, LECodedS2 = 2, LECodedS8 = 3,
   BR1M = 4, EDR2M = 5, EDR3M = 6,
+  MHDT4M = 7, MHDT6M = 8, MHDT8M = 9,
   Unknown = 255
 };
 const char* phy_name(Phy p);
 inline bool phy_is_le(Phy p) { return p == Phy::LE1M || p == Phy::LE2M || p == Phy::LECodedS2 || p == Phy::LECodedS8; }
-inline bool phy_is_bredr(Phy p) { return p == Phy::BR1M || p == Phy::EDR2M || p == Phy::EDR3M; }
+inline bool phy_is_mhdt(Phy p) { return p == Phy::MHDT4M || p == Phy::MHDT6M || p == Phy::MHDT8M; }
+inline bool phy_is_bredr(Phy p) { return p == Phy::BR1M || p == Phy::EDR2M || p == Phy::EDR3M || phy_is_mhdt(p); }
 
 // Capture constants (MT7927 WF0 path)
 constexpr double kDefaultFs = 40e6;      // 40 MSps complex
@@ -45,7 +47,8 @@ struct BurstJob {
   float    peak_snr_db = 0.f;   // detector peak SNR
   float    noise_pwr = 0.f;     // detector noise floor (linear, per 1 MHz bin)
   float    sig_pwr = 0.f;       // detector mean burst power (linear)
-  bool     wideband = false;    // detector flagged as wideband (e.g. Wi-Fi) occupancy
+  bool     wideband = false;    // detector flagged as wideband (4 MHz mHDT candidate)
+  int      bw_bins = 1;         // contiguous active 1 MHz bins measured by detector
 };
 
 // One spectrum row for the waterfall / spectrum view (detector output).

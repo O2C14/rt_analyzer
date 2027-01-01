@@ -645,6 +645,70 @@ class ProtocolLayerImpl : public ProtocolLayer {
     double ts_us = samples_to_us(p.t_start, fs_hz_);
     double wall = t0_wall_ + ts_us * 1e-6;
 
+    if (phy_is_mhdt(p.phy)) {
+      uint32_t lap = p.lap & 0xFFFFFFu;
+      int st_uap = -1;
+      uint32_t link_id = 0;
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (lap == 0) {
+          uint64_t best_pkts = 0;
+          for (const auto& kv : piconets_) {
+            if (kv.first == kGiacLap || kv.first == kLiacLap) continue;
+            if (kv.second.pkts > best_pkts) {
+              best_pkts = kv.second.pkts;
+              lap = kv.first;
+            }
+          }
+        }
+        if (lap != 0) {
+          auto& st = piconets_[lap];
+          if (st.link_id == 0) {
+            st.link_id = next_link_id_++;
+            st.lap = lap;
+            st.t0_us = ts_us;
+            st.first_seen = p.t_start;
+          }
+          st.pkts++;
+          st.pkts_ok++;
+          st.last_seen = p.t_start;
+          st.last_phy = phy_name(p.phy);
+          if (p.rf_ch >= 0 && p.rf_ch < 79) st.afh_hits[size_t(p.rf_ch)]++;
+          st_uap = st.uap;
+          link_id = st.link_id;
+        }
+      }
+      Packet pkt;
+      pkt.kind = PktKind::BREDR;
+      pkt.phy = p.phy;
+      pkt.t_start = p.t_start;
+      pkt.t_end = p.t_end;
+      pkt.t_wall = wall;
+      pkt.rf_ch = p.rf_ch;
+      pkt.rssi_dbm = p.rssi_dbm;
+      pkt.snr_db = p.snr_db;
+      pkt.cfo_hz = p.cfo_hz;
+      pkt.evm_pct = p.evm_pct;
+      pkt.lap = lap;
+      pkt.uap = st_uap;
+      pkt.link_id = link_id;
+      pkt.dlt = 255;
+      pkt.diag = std::move(p.diag);
+      pkt.type_name = (p.phy == Phy::MHDT8M) ? "mHDT-8M" : ((p.phy == Phy::MHDT6M) ? "mHDT-6M" : "mHDT-4M");
+      pkt.crc_ok = true;
+      pkt.status = PktStatus::Ok;
+      pkt.bytes = std::move(p.edr_bits);
+      int acl_est = std::max(0, int(pkt.bytes.size()) - 4);
+      char sbuf[128];
+      std::snprintf(sbuf, sizeof(sbuf), "%s payload=%dB (raw=%zuB) EVM=%.1f%% [Sync+Trailer OK]",
+                    pkt.type_name.c_str(), acl_est, pkt.bytes.size(), pkt.evm_pct);
+      pkt.summary = sbuf;
+      pkt.pcap_data = build_dlt255(p.rf_ch, p.rssi_dbm, p.phy, lap, st_uap, 0,
+                                   false, true, false, true, true, 0, pkt.bytes);
+      if (cb_) cb_(std::move(pkt));
+      return;
+    }
+
     // Extract 18-bit raw header from p.raw_bits (4 trailer + 54 FEC1/3 header)
     if (p.raw_bits.size() < 58) return;
     uint32_t hdr18_raw = 0;

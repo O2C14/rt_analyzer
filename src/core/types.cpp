@@ -11,6 +11,9 @@ const char* phy_name(Phy p) {
     case Phy::BR1M:      return "BR 1M";
     case Phy::EDR2M:     return "EDR 2M";
     case Phy::EDR3M:     return "EDR 3M";
+    case Phy::MHDT4M:    return "mHDT 4M";
+    case Phy::MHDT6M:    return "mHDT 6M";
+    case Phy::MHDT8M:    return "mHDT 8M";
     default:             return "UNK";
   }
 }

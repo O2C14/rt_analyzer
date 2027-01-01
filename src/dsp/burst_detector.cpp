@@ -168,6 +168,7 @@ class BurstDetectorImpl : public BurstDetector {
     float   peak_snr = 0.0f;
     double  sum_pwr = 0.0;
     bool    wideband = false;
+    uint8_t max_bw = 1;
   };
 
   void recompute_noise_floor() {
@@ -237,30 +238,57 @@ class BurstDetectorImpl : public BurstDetector {
       // Evaluate active mask with combined sidelobe suppression:
       // 1) Immediate neighbor local dominance (>= 0.35x of s-1 and s+1)
       // 2) strong-signal sidelobe filter +-3 MHz / 12 dB strong-signal sidelobe suppression (>= 0.0631x of max in +-3)
-      // 3) Wideband Wi-Fi OFDM rejection: >= 6 contiguous active bins at similar power -> skip!
+      // 3) Wideband classification:
+      //    >= 12 contiguous active 1 MHz bins -> 20 MHz Wi-Fi OFDM (reject entire block).
+      //    4..11 contiguous active 1 MHz bins -> wideband BT mHDT (2-4 MHz) candidate:
+      //      collapse to its single power-weighted center bin so we emit ONE BurstJob per burst!
       int max_contig = 0, cur_contig = 0;
       std::fill(cand.begin(), cand.end(), 0);
+      std::array<uint8_t, 64> bin_bw{};
+      auto close_block = [&](int s_end, int len) {
+        int s_beg = s_end - len;
+        if (len >= 12) {
+          for (int k = s_beg; k < s_end; ++k) cand[size_t(k)] = 0;
+        } else if (len >= 4) {
+          // Sticky center bin: if a bin inside [s_beg, s_end) is already active, keep tracking it
+          // so +-1 MHz spectral jitter does not split a 322 us mHDT burst across adjacent bins!
+          int sticky = -1;
+          int best_rows = -1;
+          double wsum = 0.0, pos_sum = 0.0;
+          for (int k = s_beg; k < s_end; ++k) {
+            cand[size_t(k)] = 0;
+            wsum += double(rp[k]);
+            pos_sum += double(k) * double(rp[k]);
+            if (bins_[size_t(k)].active && bins_[size_t(k)].active_rows > best_rows) {
+              best_rows = bins_[size_t(k)].active_rows;
+              sticky = k;
+            }
+          }
+          int cbin = (sticky >= 0) ? sticky
+                     : std::clamp(int(std::llround(pos_sum / std::max(wsum, 1e-9))), s_beg, s_end - 1);
+          cand[size_t(cbin)] = 2;  // 2 = collapsed wideband mHDT center bin
+          bin_bw[size_t(cbin)] = uint8_t(len);
+        } else {
+          for (int k = s_beg; k < s_end; ++k) bin_bw[size_t(k)] = uint8_t(len);
+        }
+      };
       for (int s = 1; s < nfft_ - 1; ++s) {
         float snr = rp[s] / nf_val_[size_t(s)];
         if (snr >= snr_lin) {
           ++cur_contig;
           if (cur_contig > max_contig) max_contig = cur_contig;
           cand[size_t(s)] = 1;
-        } else {
-          if (cur_contig >= 6) {
-            // Zero out the entire wideband Wi-Fi OFDM block!
-            for (int k = s - cur_contig; k < s; ++k) cand[size_t(k)] = 0;
-          }
+        } else if (cur_contig > 0) {
+          close_block(s, cur_contig);
           cur_contig = 0;
         }
       }
-      if (cur_contig >= 6) {
-        for (int k = nfft_ - 1 - cur_contig; k < nfft_ - 1; ++k) cand[size_t(k)] = 0;
-      }
-      bool is_wideband_row = (max_contig >= 6);
+      if (cur_contig > 0) close_block(nfft_ - 1, cur_contig);
+      bool is_wideband_row = (max_contig >= 12);
 
       for (int s = 1; s < nfft_ - 1; ++s) {
         if (!cand[size_t(s)]) continue;
+        if (cand[size_t(s)] == 2) continue;  // already collapsed mHDT center bin
         if (rp[s] < 0.35f * rp[s - 1] || rp[s] < 0.35f * rp[s + 1]) {
           cand[size_t(s)] = 0;
           continue;
@@ -291,14 +319,16 @@ class BurstDetectorImpl : public BurstDetector {
             bs.gap_rows = 0;
             bs.peak_snr = snr;
             bs.sum_pwr = rp[s];
-            bs.wideband = is_wideband_row;
+            bs.wideband = (cand[size_t(s)] == 2) || is_wideband_row;
+            bs.max_bw = bin_bw[size_t(s)];
           } else {
             bs.last_active_samp = row_s0 + step_samps_;
             bs.active_rows++;
             bs.gap_rows = 0;
             if (snr > bs.peak_snr) bs.peak_snr = snr;
             bs.sum_pwr += rp[s];
-            if (is_wideband_row) bs.wideband = true;
+            if (cand[size_t(s)] == 2 || is_wideband_row) bs.wideband = true;
+            if (bin_bw[size_t(s)] > bs.max_bw) bs.max_bw = bin_bw[size_t(s)];
 
             // Split excessively long bursts (e.g. continuous CW/Wi-Fi) so ring doesn't overrun
             if (bs.active_rows >= max_rows) {
@@ -331,6 +361,7 @@ class BurstDetectorImpl : public BurstDetector {
     job.noise_pwr = nf;
     job.sig_pwr = float(bs.sum_pwr / std::max(1, bs.active_rows));
     job.wideband = bs.wideband;
+    job.bw_bins = std::max(1, int(bs.max_bw));
     on_burst_(std::move(job));
   }
 

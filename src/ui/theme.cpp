@@ -56,6 +56,9 @@ ImVec4 phy_color_v4(Phy p) {
     case Phy::BR1M:      return ImVec4(0.36f, 0.58f, 0.96f, 1.0f);  // royal blue
     case Phy::EDR2M:     return ImVec4(0.95f, 0.74f, 0.22f, 1.0f);  // amber
     case Phy::EDR3M:     return ImVec4(0.96f, 0.46f, 0.22f, 1.0f);  // orange
+    case Phy::MHDT4M:    return ImVec4(0.76f, 0.42f, 0.96f, 1.0f);  // lavender
+    case Phy::MHDT6M:    return ImVec4(0.86f, 0.34f, 0.88f, 1.0f);  // orchid
+    case Phy::MHDT8M:    return ImVec4(0.96f, 0.26f, 0.72f, 1.0f);  // magenta
     default:             return ImVec4(0.60f, 0.65f, 0.72f, 1.0f);
   }
 }
@@ -80,6 +83,7 @@ ImU32 row_tint_u32(const Packet& p, bool is_m1) {
     if (p.aa == uint32_t(kBleAdvAA)) return IM_COL32(24, 115, 76, 30);
     return IM_COL32(20, 88, 122, 26);
   }
+  if (phy_is_mhdt(p.phy)) return IM_COL32(145, 32, 108, 38);
   if (p.phy == Phy::EDR3M) return IM_COL32(140, 62, 18, 34);
   if (p.phy == Phy::EDR2M) return IM_COL32(128, 96, 18, 30);
   return IM_COL32(34, 62, 120, 26);
