@@ -33,3 +33,11 @@ cmake --build build -j$(nproc)
 # Headless CLI capture & PCAPNG export
 ./build/rt_analyzer_cli --live --dur 10 --lo 2442 --pcapng /tmp/capture.pcapng
 ```
+
+## High-Throughput mHDT & Matched-Filter Sync Enhancements
+
+- **Continuous-FM Matched-Filter Access Code Sync & CFO (`src/dsp/demod_gfsk.cpp`)**:
+  - Generates the ideal `BT=0.5` GFSK instantaneous-frequency template for the 64-bit Classic Sync Word, refines sample-level timing via zero-mean continuous-FM cross-correlation, and computes data-unbiased least-squares CFO and modulation amplitude across all `64 * sps` samples.
+- **Wideband mHDT (4M / 6M / 8M) Capture & Real-Time Demodulation (`src/dsp/burst_detector.cpp`, `src/dsp/demod_mhdt.cpp`)**:
+  - Wideband burst detector classifies 20 MHz Wi-Fi OFDM (`>= 12` contiguous 1 MHz bins) for rejection while collapsing 4–11 MHz wideband Bluetooth mHDT bursts to a single sticky center bin (`bw_bins`), preventing mid-burst channel splitting.
+  - Real-time 20 MSps 21-tap RRC (`sps=5`, `alpha=0.4`) 4.000 Msps pi/4-DQPSK (8 Mbps) demodulator with 4th-power timing/CFO recovery, 4-quadrant cyclic Sync pull-in (`±2 MHz`), CFO-invariant 8 us CW preamble verification, 18-symbol all-zero trailer boundary detection, RMS EVM %, constellation/FM diagnostics, DLT 255 PCAPNG/Wireshark export, and Ellisys-style magenta UI visualization.
