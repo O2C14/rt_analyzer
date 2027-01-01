@@ -53,6 +53,8 @@ add_library(rta_core STATIC
   src/dsp/demod_mhdt.cpp
   src/dsp/burst_demodulator.cpp
   src/proto/bt_crc_whiten.cpp
+  src/proto/bt_crypto.cpp
+  src/proto/key_store.cpp
   src/proto/pcapng_writer.cpp
   src/proto/protocol_layer.cpp
   src/wireshark/ws_bridge.cpp
@@ -86,6 +88,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/main_ui.cpp)
     src/ui/waterfall_tex.cpp
     src/ui/views_overview.cpp
     src/ui/views_timing.cpp
+    src/ui/views_rf_timing.cpp
     src/ui/views_spectrum.cpp
     src/ui/views_details.cpp
     src/ui/views_phy.cpp

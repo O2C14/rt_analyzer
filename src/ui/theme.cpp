@@ -105,4 +105,16 @@ void draw_phy_pill(Phy p) {
   ImGui::Dummy(ImVec2(ts.x + pad.x * 2, ts.y + pad.y * 2));
 }
 
+ImU32 rssi_scaled_color(ImU32 base_col, float rssi_dbm) {
+  float t = (rssi_dbm - (-95.0f)) / (-25.0f - (-95.0f));
+  if (t < 0.0f) t = 0.0f;
+  if (t > 1.0f) t = 1.0f;
+  float k = 0.30f + 0.70f * t;
+  uint32_t r = uint32_t(((base_col >> IM_COL32_R_SHIFT) & 0xFFu) * k);
+  uint32_t g = uint32_t(((base_col >> IM_COL32_G_SHIFT) & 0xFFu) * k);
+  uint32_t b = uint32_t(((base_col >> IM_COL32_B_SHIFT) & 0xFFu) * k);
+  uint32_t a = (base_col >> IM_COL32_A_SHIFT) & 0xFFu;
+  return IM_COL32(r > 255 ? 255 : r, g > 255 ? 255 : g, b > 255 ? 255 : b, a);
+}
+
 }  // namespace rta::ui

@@ -15,4 +15,7 @@ ImU32 row_tint_u32(const Packet& p, bool is_m1);
 // Draw a compact colored PHY badge inside a table cell or toolbar
 void draw_phy_pill(Phy p);
 
+// Modulate packet icon color brightness by RSSI (-95..-25 dBm -> 0.30..1.00).
+ImU32 rssi_scaled_color(ImU32 base_col, float rssi_dbm);
+
 }  // namespace rta::ui

@@ -37,7 +37,6 @@ void draw_overview_window(Engine& eng, UiState& st) {
     return;
   }
 
-  // Category tabs
   const char* tabs[] = {"All", "BLE", "BR/EDR", "Adv", "Data", "Errors"};
   for (int i = 0; i < 6; ++i) {
     if (i > 0) ImGui::SameLine(0, 3);
@@ -47,17 +46,15 @@ void draw_overview_window(Engine& eng, UiState& st) {
     if (active) ImGui::PopStyleColor();
   }
 
-  ImGui::SameLine(0, 12);
-  ImGui::SetNextItemWidth(170);
-  ImGui::InputTextWithHint("##flt", "Filter proto / AA / LAP / info...", st.filter_text, sizeof(st.filter_text));
+  ImGui::SameLine(0, 8);
+  ImGui::SetNextItemWidth(145);
+  ImGui::InputTextWithHint("##flt", "Filter proto/AA/LAP/info", st.filter_text, sizeof(st.filter_text));
   ImGui::SameLine();
-  ImGui::SetNextItemWidth(58);
+  ImGui::SetNextItemWidth(48);
   ImGui::InputInt("Ch##fch", &st.filter_ch, 0, 0);
   if (st.filter_ch < -1) st.filter_ch = -1;
   if (st.filter_ch > 78) st.filter_ch = 78;
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("RF channel 0..78 (-1 = all)");
-  ImGui::SameLine();
-  ImGui::Checkbox("CRC OK", &st.filter_crc_only);
   ImGui::SameLine();
   ImGui::Checkbox("Follow", &st.follow_tail);
   ImGui::SameLine();
@@ -77,22 +74,22 @@ void draw_overview_window(Engine& eng, UiState& st) {
     st.filter_crc_only = false;
   }
 
-  // Build filtered index list under shared read lock (fast!)
   static std::vector<size_t> indices;
   indices.clear();
 
   eng.store().with_read_lock([&](const std::vector<PacketEntry>& pkts) {
     indices.reserve(pkts.size());
+    int selected_row = -1;
     for (size_t i = 0; i < pkts.size(); ++i) {
       const auto& e = pkts[i];
       const auto& p = e.pkt;
+      if (!packet_visible_global(p, st)) continue;
       if (st.ov_tab == 1 && p.kind != PktKind::LE) continue;
       if (st.ov_tab == 2 && p.kind != PktKind::BREDR) continue;
       if (st.ov_tab == 3 && !(p.kind == PktKind::LE && p.aa == uint32_t(kBleAdvAA))) continue;
       if (st.ov_tab == 4 && (p.kind == PktKind::LE && p.aa == uint32_t(kBleAdvAA))) continue;
       if (st.ov_tab == 5 && p.status == PktStatus::Ok) continue;
       if (st.filter_ch >= 0 && p.rf_ch != st.filter_ch) continue;
-      if (st.filter_crc_only && !p.crc_ok) continue;
 
       if (st.filter_text[0]) {
         const std::string& proto = (e.has_ws && !e.ws.protocol.empty()) ? e.ws.protocol : p.type_name;
@@ -107,6 +104,7 @@ void draw_overview_window(Engine& eng, UiState& st) {
           continue;
         }
       }
+      if (p.id == st.selected_id) selected_row = static_cast<int>(indices.size());
       indices.push_back(i);
     }
 
@@ -114,38 +112,50 @@ void draw_overview_window(Engine& eng, UiState& st) {
                             ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
                             ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit;
 
+    char t_hdr[32], dt_hdr[32];
+    std::snprintf(t_hdr, sizeof(t_hdr), "Time (%s)", time_unit_label(st.time_unit));
+    std::snprintf(dt_hdr, sizeof(dt_hdr), "dt (%s)", time_unit_label(st.time_unit));
+
     if (ImGui::BeginTable("OverviewTable", 11, flags)) {
       ImGui::TableSetupScrollFreeze(0, 1);
-      ImGui::TableSetupColumn("#",        ImGuiTableColumnFlags_WidthFixed, 54);
-      ImGui::TableSetupColumn("Time (s)", ImGuiTableColumnFlags_WidthFixed, 82);
-      ImGui::TableSetupColumn("dt (ms)",  ImGuiTableColumnFlags_WidthFixed, 64);
-      ImGui::TableSetupColumn("PHY",      ImGuiTableColumnFlags_WidthFixed, 58);
-      ImGui::TableSetupColumn("Ch/MHz",   ImGuiTableColumnFlags_WidthFixed, 70);
-      ImGui::TableSetupColumn("RSSI",     ImGuiTableColumnFlags_WidthFixed, 52);
-      ImGui::TableSetupColumn("AA / LAP", ImGuiTableColumnFlags_WidthFixed, 80);
-      ImGui::TableSetupColumn("Proto",    ImGuiTableColumnFlags_WidthFixed, 66);
-      ImGui::TableSetupColumn("Len",      ImGuiTableColumnFlags_WidthFixed, 42);
-      ImGui::TableSetupColumn("CRC",      ImGuiTableColumnFlags_WidthFixed, 42);
-      ImGui::TableSetupColumn("Wireshark Info / Summary", ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn("#",        ImGuiTableColumnFlags_WidthFixed, 46);
+      ImGui::TableSetupColumn(t_hdr,      ImGuiTableColumnFlags_WidthFixed, 86);
+      ImGui::TableSetupColumn(dt_hdr,     ImGuiTableColumnFlags_WidthFixed, 72);
+      ImGui::TableSetupColumn("PHY",      ImGuiTableColumnFlags_WidthFixed, 56);
+      ImGui::TableSetupColumn("Ch/MHz",   ImGuiTableColumnFlags_WidthFixed, 66);
+      ImGui::TableSetupColumn("RSSI",     ImGuiTableColumnFlags_WidthFixed, 44);
+      ImGui::TableSetupColumn("AA / LAP", ImGuiTableColumnFlags_WidthFixed, 72);
+      ImGui::TableSetupColumn("Proto",    ImGuiTableColumnFlags_WidthFixed, 62);
+      ImGui::TableSetupColumn("Len",      ImGuiTableColumnFlags_WidthFixed, 38);
+      ImGui::TableSetupColumn("CRC",      ImGuiTableColumnFlags_WidthFixed, 34);
+      ImGui::TableSetupColumn("Info",     ImGuiTableColumnFlags_WidthStretch);
       ImGui::TableHeadersRow();
 
-      // Auto-disengage Follow if user scrolls up manually
-      if (ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel > 0.0f) {
-        st.follow_tail = false;
+      // Jump & scroll to selected row when requested by a timing view click!
+      if (st.scroll_to_selected) {
+        if (selected_row >= 0) {
+          float row_h = ImGui::GetTextLineHeightWithSpacing();
+          float target_y = std::max(0.0f, float(selected_row) * row_h - ImGui::GetWindowHeight() * 0.35f);
+          ImGui::SetScrollY(target_y);
+        }
+        st.scroll_to_selected = false;
       }
 
       ImGuiListClipper clipper;
       clipper.Begin(int(indices.size()));
       while (clipper.Step()) {
         for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-          size_t idx = indices[size_t(row)];
-          const auto& e = pkts[idx];
+          const auto& e = pkts[indices[size_t(row)]];
           const auto& p = e.pkt;
           bool selected = (p.id == st.selected_id);
           bool is_m1 = (st.has_m1 && p.id == st.m1_id);
 
           ImGui::TableNextRow();
-          ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, row_tint_u32(p, is_m1));
+          if (selected) {
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(34, 96, 152, 220));
+          } else {
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, row_tint_u32(p, is_m1));
+          }
 
           // Col 0: #
           ImGui::TableNextColumn();
@@ -157,7 +167,6 @@ void draw_overview_window(Engine& eng, UiState& st) {
             st.follow_tail = false;
             st.hl_pos = -1;
             st.hl_size = 0;
-            // Center Instant Timing on selected packet if outside window
             double t = samples_to_us(p.t_start) * 1e-6;
             if (t < st.tm_t0 || t > st.tm_t0 + st.tm_span) {
               st.tm_live_edge = false;
@@ -165,19 +174,21 @@ void draw_overview_window(Engine& eng, UiState& st) {
             }
           }
 
-          // Col 1: Time (s)
+          // Col 1: Time
           ImGui::TableNextColumn();
           double t_s = samples_to_us(p.t_start) * 1e-6;
-          ImGui::Text("%.6f", t_s);
+          std::string t_str = format_time(t_s, st.time_unit);
+          ImGui::TextUnformatted(t_str.c_str());
 
-          // Col 2: dt (ms)
+          // Col 2: dt
           ImGui::TableNextColumn();
-          double dt_ms = 0.0;
+          double dt_s = 0.0;
           if (row > 0) {
             double prev_s = samples_to_us(pkts[indices[size_t(row - 1)]].pkt.t_start) * 1e-6;
-            dt_ms = (t_s - prev_s) * 1000.0;
+            dt_s = t_s - prev_s;
           }
-          ImGui::Text("%.3f", dt_ms);
+          std::string dt_str = format_delta_time(dt_s, st.time_unit);
+          ImGui::TextUnformatted(dt_str.c_str());
 
           // Col 3: PHY pill
           ImGui::TableNextColumn();
@@ -213,8 +224,15 @@ void draw_overview_window(Engine& eng, UiState& st) {
           ImGui::TextUnformatted(p.crc_ok ? "OK" : (p.status == PktStatus::CrcError ? "ERR" : "--"));
           ImGui::PopStyleColor();
 
-          // Col 10: Info
+          // Col 10: Enc badge + Info
           ImGui::TableNextColumn();
+          if (p.enc_state == EncState::Encrypted) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.20f, 1.0f), "[Enc]");
+            ImGui::SameLine(0, 4);
+          } else if (p.enc_state == EncState::Decrypted) {
+            ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f), "[Dec]");
+            ImGui::SameLine(0, 4);
+          }
           const std::string& info = (e.has_ws && !e.ws.info.empty()) ? e.ws.info : p.summary;
           if (e.has_ws && e.ws.malformed) {
             ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "[!] %s", info.c_str());

@@ -9,6 +9,7 @@
 
 #include <GL/gl.h>
 #include <SDL.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,14 +20,15 @@
 namespace {
 
 bool save_gl_screenshot_ppm(const std::string& path, int w, int h) {
-  std::vector<uint8_t> rgb(size_t(w) * size_t(h) * 3u);
+  std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
   glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
   FILE* fp = std::fopen(path.c_str(), "wb");
   if (!fp) return false;
   std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
   for (int y = h - 1; y >= 0; --y) {
-    std::fwrite(rgb.data() + size_t(y) * size_t(w) * 3u, 1, size_t(w) * 3u, fp);
+    std::fwrite(rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u,
+                1, static_cast<size_t>(w) * 3u, fp);
   }
   std::fclose(fp);
   return true;
@@ -37,7 +39,9 @@ bool save_gl_screenshot_ppm(const std::string& path, int w, int h) {
 int main(int argc, char** argv) {
   std::string replay_path;
   std::string screenshot_path;
-  bool auto_live = false;
+  bool want_live = false;
+  bool auto_start = false;
+  bool show_mhdt = false;
   double speed = 1.0;
   double quit_after = 0.0;
   int lo_mhz = 2442;
@@ -46,7 +50,9 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--replay" && i + 1 < argc) replay_path = argv[++i];
-    else if (a == "--live") auto_live = true;
+    else if (a == "--live") want_live = true;
+    else if (a == "--auto-start") auto_start = true;
+    else if (a == "--show-mhdt") show_mhdt = true;
     else if (a == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
     else if (a == "--lo" && i + 1 < argc) lo_mhz = std::atoi(argv[++i]);
     else if (a == "--screenshot" && i + 1 < argc) screenshot_path = argv[++i];
@@ -79,7 +85,6 @@ int main(int argc, char** argv) {
 
   SDL_GLContext gl_ctx = SDL_GL_CreateContext(win);
   if (!gl_ctx) {
-    // Fallback to compatibility 3.0 if core 3.3 unavailable
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, 0);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -100,7 +105,7 @@ int main(int argc, char** argv) {
   ImGuiIO& io = ImGui::GetIO();
   io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-  if (!screenshot_path.empty()) io.IniFilename = nullptr;  // clean default layout for screenshots
+  if (!screenshot_path.empty()) io.IniFilename = nullptr;
 
   rta::ui::apply_ellisys_theme();
   ImGui_ImplSDL2_InitForOpenGL(win, gl_ctx);
@@ -111,15 +116,23 @@ int main(int argc, char** argv) {
   rta::ui::UiState st;
   st.lo_mhz = lo_mhz;
   st.replay_speed = float(speed);
+  st.show_mhdt = show_mhdt;
+  std::snprintf(st.key_file_path, sizeof(st.key_file_path), "%s", eng.key_store().last_path().c_str());
 
-  std::string err;
   if (!replay_path.empty()) {
     std::snprintf(st.replay_path, sizeof(st.replay_path), "%s", replay_path.c_str());
-    if (!eng.start_replay(replay_path, speed, false, &err)) st.status_msg = "Replay error: " + err;
-    else st.status_msg = "Replaying " + replay_path;
-  } else if (auto_live) {
-    if (!eng.start_live(st.sock_path, st.lo_mhz, 40, &err)) st.status_msg = "Live error: " + err;
-    else st.status_msg = "Streaming live 40 MSps from MT7927";
+  }
+
+  // Only start capture automatically if --auto-start is explicitly passed!
+  std::string err;
+  if (auto_start) {
+    if (!replay_path.empty()) {
+      if (!eng.start_replay(replay_path, speed, false, &err)) st.status_msg = "Replay error: " + err;
+      else st.status_msg = "Replaying " + replay_path;
+    } else if (want_live) {
+      if (!eng.start_live(st.sock_path, st.lo_mhz, 40, &err)) st.status_msg = "Live error: " + err;
+      else st.status_msg = "Streaming live 40 MSps from MT7927";
+    }
   }
 
   auto t_start = std::chrono::steady_clock::now();
@@ -138,19 +151,49 @@ int main(int argc, char** argv) {
       }
     }
 
-    // For automated screenshot verification: pick a rich dissected packet (EDR 3M or ATT) once available
-    if (!screenshot_path.empty() && !auto_selected && eng.store().count() > 80) {
+    // For automated screenshot verification: pick a rich packet & seed 2 snapped anchors
+    if (!screenshot_path.empty() && auto_start && !auto_selected && eng.store().count() > 40) {
       eng.store().with_read_lock([&](const std::vector<rta::PacketEntry>& pkts) {
-        for (const auto& e : pkts) {
+        for (size_t i = 0; i < pkts.size(); ++i) {
+          const auto& e = pkts[i];
+          if (!rta::ui::packet_visible_global(e.pkt, st)) continue;
           if (e.pkt.crc_ok &&
-              (rta::phy_is_mhdt(e.pkt.phy) || (e.has_ws && (e.pkt.phy == rta::Phy::EDR3M || e.ws.protocol == "ATT")))) {
+              (rta::phy_is_mhdt(e.pkt.phy) ||
+               (e.has_ws && (e.pkt.phy == rta::Phy::EDR3M || e.ws.protocol == "ATT" ||
+                             e.ws.protocol == "RFCOMM" || e.ws.protocol == "BTL2CAP")))) {
             st.selected_id = e.pkt.id;
+            st.scroll_to_selected = true;
+            st.follow_tail = false;
             st.m1_id = e.pkt.id;
             st.has_m1 = true;
             st.m1_sec = rta::samples_to_us(e.pkt.t_start) * 1e-6;
             st.tm_live_edge = false;
-            st.tm_t0 = std::max(0.0, st.m1_sec - 0.015);
-            st.tm_span = 0.040;
+            st.tm_t0 = std::max(0.0, st.m1_sec - 0.008);
+            st.tm_span = 0.024;
+            if (st.anchors.empty()) {
+              rta::ui::TimeAnchor a1;
+              a1.id = st.next_anchor_id++;
+              a1.t_sec = rta::samples_to_us(e.pkt.t_start) * 1e-6;
+              a1.snapped = true;
+              a1.snap_pkt_id = e.pkt.id;
+              a1.snap_is_end = false;
+              st.anchors.push_back(a1);
+              // Second anchor snapped to a nearby later packet
+              for (size_t j = i + 1; j < pkts.size(); ++j) {
+                if (!rta::ui::packet_visible_global(pkts[j].pkt, st)) continue;
+                double t2 = rta::samples_to_us(pkts[j].pkt.t_start) * 1e-6;
+                if (t2 > a1.t_sec + 0.002) {
+                  rta::ui::TimeAnchor a2;
+                  a2.id = st.next_anchor_id++;
+                  a2.t_sec = t2;
+                  a2.snapped = true;
+                  a2.snap_pkt_id = pkts[j].pkt.id;
+                  a2.snap_is_end = false;
+                  st.anchors.push_back(a2);
+                  break;
+                }
+              }
+            }
             auto_selected = true;
             break;
           }
