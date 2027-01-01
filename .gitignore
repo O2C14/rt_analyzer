@@ -1,0 +1,16 @@
+build/
+build_cfg.log
+*.o
+*.a
+*.so
+*.wf0
+*.wf0.json
+*.pcapng
+*.pcap
+*.csv
+*.ppm
+*.png
+*.pklg
+imgui.ini
+.vscode/
+__pycache__/
