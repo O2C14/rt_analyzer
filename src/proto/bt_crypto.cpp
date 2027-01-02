@@ -130,100 +130,243 @@ struct E0State {
   uint64_t lfsr4 = 0;  // 39 bits
   uint8_t  c_prev = 0; // c_{t-1} (2 bits)
   uint8_t  c_curr = 0; // c_t     (2 bits)
+  uint8_t  c_next = 0; // c_{t+1} (2 bits)
+  bool     first_bit_pending = false;
 
-  static inline uint8_t t1(uint8_t c) { return c & 3; }
+  static inline uint8_t t1(uint8_t c) { return c & 3u; }
   static inline uint8_t t2(uint8_t c) {
-    // T2(c1, c0) = (c0, c1 ^ c0)
-    uint8_t c0 = c & 1;
-    uint8_t c1 = (c >> 1) & 1;
-    return static_cast<uint8_t>((c0 << 1) | (c1 ^ c0));
+    // T2(c1, c0) = (c0, c1 ^ c0) -> [0, 3, 1, 2]
+    static const uint8_t kT2[4] = {0u, 3u, 1u, 2u};
+    return kT2[c & 3u];
   }
 
-  uint8_t clock_bit(uint8_t mode_in1 = 0, uint8_t mode_in2 = 0,
-                    uint8_t mode_in3 = 0, uint8_t mode_in4 = 0,
-                    bool load_mode = false) {
-    // Output bits (x1..x4) taken from taps:
-    // LFSR1 bit 23 (0-indexed from LSB = newest), LFSR2 bit 23, LFSR3 bit 31, LFSR4 bit 31
-    uint8_t x1 = static_cast<uint8_t>((lfsr1 >> 23) & 1);
-    uint8_t x2 = static_cast<uint8_t>((lfsr2 >> 23) & 1);
-    uint8_t x3 = static_cast<uint8_t>((lfsr3 >> 31) & 1);
-    uint8_t x4 = static_cast<uint8_t>((lfsr4 >> 31) & 1);
-
-    uint8_t y = static_cast<uint8_t>(x1 + x2 + x3 + x4);
-    uint8_t z = static_cast<uint8_t>((x1 ^ x2 ^ x3 ^ x4 ^ (c_curr & 1)) & 1);
-
-    uint8_t s_next = static_cast<uint8_t>((y + c_curr) >> 1);  // 2 bits
-    uint8_t c_next = static_cast<uint8_t>(s_next ^ t1(c_curr) ^ t2(c_prev));
-    c_prev = c_curr;
-    c_curr = c_next & 3;
-
-    // Feedback polynomials (Core Spec Vol 2 Part H §2.4.1):
-    // f1(t) = t^25 + t^20 + t^12 + t^8 + 1  -> taps 24,19,11,7
-    // f2(t) = t^31 + t^24 + t^16 + t^12 + 1 -> taps 30,23,15,11
-    // f3(t) = t^33 + t^28 + t^24 + t^4 + 1  -> taps 32,27,23,3
-    // f4(t) = t^39 + t^36 + t^28 + t^4 + 1  -> taps 38,35,27,3
-    uint8_t fb1 = load_mode ? mode_in1
-                            : static_cast<uint8_t>(((lfsr1 >> 24) ^ (lfsr1 >> 19) ^ (lfsr1 >> 11) ^ (lfsr1 >> 7)) & 1);
-    uint8_t fb2 = load_mode ? mode_in2
-                            : static_cast<uint8_t>(((lfsr2 >> 30) ^ (lfsr2 >> 23) ^ (lfsr2 >> 15) ^ (lfsr2 >> 11)) & 1);
-    uint8_t fb3 = load_mode ? mode_in3
-                            : static_cast<uint8_t>(((lfsr3 >> 32) ^ (lfsr3 >> 27) ^ (lfsr3 >> 23) ^ (lfsr3 >> 3)) & 1);
-    uint8_t fb4 = load_mode ? mode_in4
-                            : static_cast<uint8_t>(((lfsr4 >> 38) ^ (lfsr4 >> 35) ^ (lfsr4 >> 27) ^ (lfsr4 >> 3)) & 1);
+  inline void shift_lfsrs(uint8_t in1, uint8_t in2, uint8_t in3, uint8_t in4,
+                          bool fb_en1, bool fb_en2, bool fb_en3, bool fb_en4) {
+    uint8_t fb1 = in1 & 1u;
+    if (fb_en1) fb1 ^= uint8_t(((lfsr1 >> 24) ^ (lfsr1 >> 19) ^ (lfsr1 >> 11) ^ (lfsr1 >> 7)) & 1u);
+    uint8_t fb2 = in2 & 1u;
+    if (fb_en2) fb2 ^= uint8_t(((lfsr2 >> 30) ^ (lfsr2 >> 23) ^ (lfsr2 >> 15) ^ (lfsr2 >> 11)) & 1u);
+    uint8_t fb3 = in3 & 1u;
+    if (fb_en3) fb3 ^= uint8_t(((lfsr3 >> 32) ^ (lfsr3 >> 27) ^ (lfsr3 >> 23) ^ (lfsr3 >> 3)) & 1u);
+    uint8_t fb4 = in4 & 1u;
+    if (fb_en4) fb4 ^= uint8_t(((lfsr4 >> 38) ^ (lfsr4 >> 35) ^ (lfsr4 >> 27) ^ (lfsr4 >> 3)) & 1u);
 
     lfsr1 = ((lfsr1 << 1) | fb1) & ((1u << 25) - 1u);
     lfsr2 = ((lfsr2 << 1) | fb2) & ((1u << 31) - 1u);
     lfsr3 = ((lfsr3 << 1) | fb3) & ((1ull << 33) - 1ull);
     lfsr4 = ((lfsr4 << 1) | fb4) & ((1ull << 39) - 1ull);
+  }
+
+  inline uint8_t eval_combiner() {
+    uint8_t x1 = uint8_t((lfsr1 >> 23) & 1u);
+    uint8_t x2 = uint8_t((lfsr2 >> 23) & 1u);
+    uint8_t x3 = uint8_t((lfsr3 >> 31) & 1u);
+    uint8_t x4 = uint8_t((lfsr4 >> 31) & 1u);
+    uint8_t y = uint8_t(x1 + x2 + x3 + x4);
+    uint8_t z = uint8_t((x1 ^ x2 ^ x3 ^ x4 ^ (c_curr & 1u)) & 1u);
+    uint8_t s_next = uint8_t((y + c_curr) >> 1);
+    c_next = uint8_t((s_next ^ t1(c_curr) ^ t2(c_prev)) & 3u);
     return z;
   }
 
   void init(const uint8_t* kc, size_t kc_len, const uint8_t bd_addr[6], uint32_t clk26) {
-    // Prepare 16-byte Kc' (zero-padded if shorter)
     uint8_t k[16] = {};
     size_t n = std::min<size_t>(kc_len, 16);
-    std::memcpy(k, kc, n);
+    if (kc && n > 0) std::memcpy(k, kc, n);
 
-    // Build 128-bit parallel load vector into the 4 LFSRs (25 + 31 + 33 + 39 = 128 bits):
-    // Standard E0 initialization mixes Kc', BD_ADDR (48 bits), CLK26 (26 bits), and 0x0111 constant.
-    auto get_bit = [](const uint8_t* buf, int idx) -> uint8_t {
-      return static_cast<uint8_t>((buf[idx >> 3] >> (idx & 7)) & 1);
-    };
-    uint8_t clk_bytes[4] = {
-      static_cast<uint8_t>(clk26 & 0xFF),
-      static_cast<uint8_t>((clk26 >> 8) & 0xFF),
-      static_cast<uint8_t>((clk26 >> 16) & 0xFF),
-      static_cast<uint8_t>((clk26 >> 24) & 0x03)
-    };
+    uint8_t cl0 = uint8_t(clk26 & 0xFFu);
+    uint8_t cl1 = uint8_t((clk26 >> 8) & 0xFFu);
+    uint8_t cl2 = uint8_t((clk26 >> 16) & 0xFFu);
+    uint8_t cl3 = uint8_t((clk26 >> 24) & 0x03u);
+    uint8_t cll = cl0 & 0x0Fu;
+    uint8_t clu = (cl0 >> 4) & 0x0Fu;
+    uint8_t cl24 = cl3 & 1u;
+    uint8_t cl25 = (cl3 >> 1) & 1u;
+
+    // Exact Vol 2 Part H §2.4.2 serial shift-in bitstreams (LSB shifted in first)
+    uint64_t in1 = uint64_t(cl24)
+                 | (uint64_t(k[0]) << 1)  | (uint64_t(k[4]) << 9)
+                 | (uint64_t(k[8]) << 17) | (uint64_t(k[12]) << 25)
+                 | (uint64_t(cl1) << 33)  | (uint64_t(bd_addr[2]) << 41);
+    uint64_t in2 = 0x1ull | (uint64_t(cll) << 3)
+                 | (uint64_t(k[1]) << 7)  | (uint64_t(k[5]) << 15)
+                 | (uint64_t(k[9]) << 23) | (uint64_t(k[13]) << 31)
+                 | (uint64_t(bd_addr[0]) << 39) | (uint64_t(bd_addr[3]) << 47);
+    uint64_t in3 = uint64_t(cl25)
+                 | (uint64_t(k[2]) << 1)  | (uint64_t(k[6]) << 9)
+                 | (uint64_t(k[10]) << 17) | (uint64_t(k[14]) << 25)
+                 | (uint64_t(cl2) << 33)  | (uint64_t(bd_addr[4]) << 41);
+    uint64_t in4 = 0x7ull | (uint64_t(clu) << 3)
+                 | (uint64_t(k[3]) << 7)  | (uint64_t(k[7]) << 15)
+                 | (uint64_t(k[11]) << 23) | (uint64_t(k[15]) << 31)
+                 | (uint64_t(bd_addr[1]) << 39) | (uint64_t(bd_addr[5]) << 47);
 
     lfsr1 = 0; lfsr2 = 0; lfsr3 = 0; lfsr4 = 0;
-    c_prev = 0; c_curr = 0;
+    c_prev = 0; c_curr = 0; c_next = 0;
 
-    // 39-cycle parallel shift-in of Kc', BD_ADDR, and CLK26 across the 4 registers
-    for (int t = 0; t < 39; ++t) {
-      uint8_t in1 = (t < 25) ? (get_bit(k, t) ^ get_bit(bd_addr, t % 48)) : 0;
-      uint8_t in2 = (t < 31) ? (get_bit(k, 25 + t) ^ get_bit(bd_addr, (t + 25) % 48)) : 0;
-      uint8_t in3 = (t < 33) ? (get_bit(k, 56 + t) ^ get_bit(clk_bytes, t % 26)) : 0;
-      uint8_t in4 = get_bit(k, 89 + t) ^ get_bit(clk_bytes, (t + 7) % 26);
-      clock_bit(in1, in2, in3, in4, true);
+    uint8_t outz[16] = {};
+    for (int index = 0; index < 239; ++index) {
+      if (index >= 39) {
+        c_prev = c_curr;
+        c_curr = c_next;
+      }
+      if (index == 38) {
+        c_curr = 0;
+        c_prev = 0;
+      }
+      shift_lfsrs(uint8_t(in1 & 1u), uint8_t(in2 & 1u), uint8_t(in3 & 1u), uint8_t(in4 & 1u),
+                  index >= 25, index >= 31, index >= 33, index >= 39);
+      in1 >>= 1; in2 >>= 1; in3 >>= 1; in4 >>= 1;
+
+      uint8_t z = eval_combiner();
+      if (index >= 111) {
+        int pos = index - 111;
+        outz[pos >> 3] |= uint8_t(z << (pos & 7));
+      }
     }
 
-    // Pre-clock 200 times; capture last 128 bits as re-initialization state
-    uint8_t reinit[128] = {};
-    for (int t = 0; t < 200; ++t) {
-      uint8_t z = clock_bit();
-      if (t >= 72) reinit[t - 72] = z;
-    }
+    // Parallel load LFSR1..4 from last 128 output bits while holding c_curr and c_prev
+    lfsr1 = uint32_t(outz[0]) | (uint32_t(outz[4]) << 8)
+          | (uint32_t(outz[8]) << 16) | (uint32_t(outz[12] & 1u) << 24);
+    lfsr2 = uint32_t(outz[1]) | (uint32_t(outz[5]) << 8)
+          | (uint32_t(outz[9]) << 16) | (uint32_t((outz[12] >> 1) & 0x7Fu) << 24);
+    lfsr3 = uint64_t(outz[2]) | (uint64_t(outz[6]) << 8)
+          | (uint64_t(outz[10]) << 16) | (uint64_t(outz[13]) << 24)
+          | (uint64_t(outz[15] & 1u) << 32);
+    lfsr4 = uint64_t(outz[3]) | (uint64_t(outz[7]) << 8)
+          | (uint64_t(outz[11]) << 16) | (uint64_t(outz[14]) << 24)
+          | (uint64_t((outz[15] >> 1) & 0x7Fu) << 32);
+    first_bit_pending = true;
+  }
 
-    // Reload the 4 LFSRs from the 128 captured bits (keeping combiner state c_curr, c_prev)
-    lfsr1 = 0; lfsr2 = 0; lfsr3 = 0; lfsr4 = 0;
-    int pos = 0;
-    for (int i = 0; i < 25; ++i) lfsr1 |= (uint32_t(reinit[pos++]) << i);
-    for (int i = 0; i < 31; ++i) lfsr2 |= (uint32_t(reinit[pos++]) << i);
-    for (int i = 0; i < 33; ++i) lfsr3 |= (uint64_t(reinit[pos++]) << i);
-    for (int i = 0; i < 39; ++i) lfsr4 |= (uint64_t(reinit[pos++]) << i);
+  inline uint8_t next_keystream_bit() {
+    if (first_bit_pending) {
+      first_bit_pending = false;
+      return eval_combiner();
+    }
+    c_prev = c_curr;
+    c_curr = c_next;
+    shift_lfsrs(0, 0, 0, 0, true, true, true, true);
+    return eval_combiner();
   }
 };
+
+// ============================================================================
+// Classic BT SAFER+ Ar / Ar' (Bluetooth Core Spec Vol 2 Part H §3)
+// ============================================================================
+struct SaferTables {
+  uint8_t exp45[256];
+  uint8_t log45[256];
+  SaferTables() {
+    uint32_t v = 1;
+    exp45[0] = 1;
+    log45[1] = 0;
+    for (int i = 1; i < 256; ++i) {
+      v = (v * 45u) % 257u;
+      uint8_t b = (i == 128) ? 0u : uint8_t(v & 0xFFu);
+      exp45[i] = b;
+      log45[b] = uint8_t(i);
+    }
+    exp45[128] = 0;
+    log45[0] = 128;
+  }
+};
+
+const SaferTables& safer_tables() {
+  static const SaferTables tbl;
+  return tbl;
+}
+
+void safer_ar(const uint8_t key[16], const uint8_t in[16], bool is_ar_prime, uint8_t out[16]) {
+  const auto& tbl = safer_tables();
+  uint8_t b[17];
+  uint8_t parity = 0;
+  for (int i = 0; i < 16; ++i) {
+    b[i] = key[i];
+    parity ^= key[i];
+  }
+  b[16] = parity;
+
+  uint8_t rk[17][16];
+  for (int r = 1; r <= 17; ++r) {
+    if (r == 1) {
+      std::memcpy(rk[0], b, 16);
+    } else {
+      for (int j = 0; j < 16; ++j) {
+        uint8_t bias = tbl.exp45[tbl.exp45[(17 * r + j + 1) & 0xFF]];
+        rk[r - 1][j] = uint8_t((b[(r - 1 + j) % 17] + bias) & 0xFFu);
+      }
+    }
+    for (int i = 0; i < 17; ++i) {
+      b[i] = uint8_t(((b[i] << 3) | (b[i] >> 5)) & 0xFFu);
+    }
+  }
+
+  static const int kPerm[16] = {8, 11, 12, 15, 2, 1, 6, 5, 10, 9, 14, 13, 0, 7, 4, 3};
+  uint8_t d[16];
+  std::memcpy(d, in, 16);
+
+  auto apply_xor_add = [](uint8_t x[16], const uint8_t k[16]) {
+    for (int j = 0; j < 16; ++j) {
+      int m = j & 3;
+      if (m == 0 || m == 3) x[j] ^= k[j];
+      else                  x[j] = uint8_t((x[j] + k[j]) & 0xFFu);
+    }
+  };
+  auto apply_add_xor = [](uint8_t x[16], const uint8_t k[16]) {
+    for (int j = 0; j < 16; ++j) {
+      int m = j & 3;
+      if (m == 0 || m == 3) x[j] = uint8_t((x[j] + k[j]) & 0xFFu);
+      else                  x[j] ^= k[j];
+    }
+  };
+
+  for (int round = 1; round <= 8; ++round) {
+    if (is_ar_prime && round == 3) {
+      apply_xor_add(d, in);
+    }
+    apply_xor_add(d, rk[2 * round - 2]);
+    for (int j = 0; j < 16; ++j) {
+      int m = j & 3;
+      d[j] = (m == 0 || m == 3) ? tbl.exp45[d[j]] : tbl.log45[d[j]];
+    }
+    apply_add_xor(d, rk[2 * round - 1]);
+
+    // 4 stages of PHT interleaved with 3 Armenian Shuffles
+    for (int stage = 0; stage < 4; ++stage) {
+      if (stage > 0) {
+        uint8_t t[16];
+        std::memcpy(t, d, 16);
+        for (int j = 0; j < 16; ++j) d[j] = t[kPerm[j]];
+      }
+      for (int i = 0; i < 8; ++i) {
+        uint8_t x = d[2 * i];
+        uint8_t y = d[2 * i + 1];
+        d[2 * i]     = uint8_t((2u * x + y) & 0xFFu);
+        d[2 * i + 1] = uint8_t((x + y) & 0xFFu);
+      }
+    }
+  }
+  apply_xor_add(d, rk[16]);
+  std::memcpy(out, d, 16);
+}
+
+void safer_hash(const uint8_t key[16], const uint8_t i1[16], const uint8_t* i2, int L, uint8_t out[16]) {
+  uint8_t t[16];
+  safer_ar(key, i1, false, t);
+  for (int j = 0; j < 16; ++j) {
+    t[j] = uint8_t(((t[j] ^ i1[j]) + i2[j % L]) & 0xFFu);
+  }
+  static const uint8_t kPrimes[8] = {233, 229, 223, 193, 179, 167, 149, 131};
+  uint8_t k_off[16];
+  for (int j = 0; j < 8; ++j) {
+    k_off[j] = (j & 1) ? uint8_t(key[j] ^ kPrimes[j]) : uint8_t((key[j] + kPrimes[j]) & 0xFFu);
+  }
+  for (int j = 0; j < 8; ++j) {
+    k_off[8 + j] = (j & 1) ? uint8_t((key[8 + j] + kPrimes[j]) & 0xFFu) : uint8_t(key[8 + j] ^ kPrimes[j]);
+  }
+  safer_ar(k_off, t, true, out);
+}
 
 }  // namespace
 
@@ -271,6 +414,18 @@ std::array<uint8_t, 16> ble_derive_sk(const uint8_t ltk_be[16], const uint8_t sk
   std::array<uint8_t, 16> sk_be{};
   aes128_encrypt_block(ltk_be, skd_be, sk_be.data());
   return sk_be;
+}
+
+std::array<uint8_t, 16> ble_legacy_derive_stk(const uint8_t tk_be[16],
+                                              const uint8_t srand_ota[16],
+                                              const uint8_t mrand_ota[16]) {
+  // Vol 3 Part H §2.2.4: s1(k, r1, r2) = e(k, r1'[63:0] || r2'[63:0])
+  uint8_t r_be[16];
+  for (int i = 0; i < 8; ++i) r_be[i]     = srand_ota[7 - i];
+  for (int i = 0; i < 8; ++i) r_be[8 + i] = mrand_ota[7 - i];
+  std::array<uint8_t, 16> stk_be{};
+  aes128_encrypt_block(tk_be, r_be, stk_be.data());
+  return stk_be;
 }
 
 bool ble_ccm_encrypt(const uint8_t sk_be[16], const uint8_t iv_ota[8],
@@ -328,7 +483,7 @@ void bredr_e0_keystream(const uint8_t* kc_prime, size_t kc_len,
   for (size_t i = 0; i < nbytes; ++i) {
     uint8_t b = 0;
     for (int bit = 0; bit < 8; ++bit) {
-      b |= static_cast<uint8_t>(st.clock_bit() << bit);
+      b |= static_cast<uint8_t>(st.next_keystream_bit() << bit);
     }
     out_ks[i] = b;
   }
@@ -343,6 +498,82 @@ void bredr_e0_crypt(const uint8_t* kc_prime, size_t kc_len,
   std::vector<uint8_t> ks(nbytes);
   bredr_e0_keystream(kc_prime, kc_len, bd_addr, clk26, ks.data(), nbytes);
   for (size_t i = 0; i < nbytes; ++i) out[i] = in[i] ^ ks[i];
+}
+
+void bredr_e1(const uint8_t key[16], const uint8_t rand16[16],
+              const uint8_t bd_addr[6], uint8_t sres_out[4], uint8_t aco_out[12]) {
+  uint8_t h[16];
+  safer_hash(key, rand16, bd_addr, 6, h);
+  if (sres_out) std::memcpy(sres_out, h, 4);
+  if (aco_out)  std::memcpy(aco_out, h + 4, 12);
+}
+
+void bredr_e3(const uint8_t key[16], const uint8_t en_rand[16],
+              const uint8_t cof[12], uint8_t kc_out[16]) {
+  safer_hash(key, en_rand, cof, 12, kc_out);
+}
+
+void bredr_kc_to_kc_prime(const uint8_t kc[16], int key_size_bytes,
+                          uint8_t kc_prime_out[16]) {
+  if (key_size_bytes >= 16 || key_size_bytes <= 0) {
+    std::memcpy(kc_prime_out, kc, 16);
+    return;
+  }
+  // Core Spec Vol 2 Part H §4.3 Table 4.1 (g1 and g2 for L = 1..15, split into hi/lo 64-bit)
+  static const uint64_t kG1Hi[15] = {
+    0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull,
+    0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull,
+    0x0000000000000000ull, 0x0000000000000001ull, 0x0000000000000100ull,
+    0x0000000000010000ull, 0x0000000001000000ull, 0x0000000100000000ull,
+    0x0000010000000000ull, 0x0001000000000000ull, 0x0100000000000000ull
+  };
+  static const uint64_t kG1Lo[15] = {
+    0x000000000000011dull, 0x000000000001003full, 0x00000000010000dbull,
+    0x00000001000000afull, 0x0000010000000039ull, 0x0001000000000291ull,
+    0x0100000000000095ull, 0x000000000000001bull, 0x0000000000000609ull,
+    0x0000000000000215ull, 0x000000000000013bull, 0x00000000000000ddull,
+    0x000000000000049dull, 0x000000000000014full, 0x00000000000000e7ull
+  };
+  static const uint64_t kG2Hi[15] = {
+    0x00e275a0abd218d4ull, 0x0001e3f63d7659b3ull, 0x000001bef66c6c3aull,
+    0x000000016ab89969ull, 0x0000000001630632ull, 0x0000000000002c93ull,
+    0x00000000000000b3ull, 0x0000000000000000ull, 0x0000000000000000ull,
+    0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull,
+    0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull
+  };
+  static const uint64_t kG2Lo[15] = {
+    0xcf928b9bbf6cb08full, 0x7f18c258cff6efefull, 0xb1030a5a1919808bull,
+    0xde17467fd3736ad9ull, 0x91da50ec55715247ull, 0x52aa6cc054468311ull,
+    0xf7fffce279f3a073ull, 0xa1ab815bc7ec8025ull, 0x0002c98011d8b04dull,
+    0x0000058e24f9a4bbull, 0x0000000ca76024d7ull, 0x000000001c9c26b9ull,
+    0x000000000026d9e3ull, 0x0000000000004377ull, 0x0000000000000089ull
+  };
+
+  auto bitlen128 = [](unsigned __int128 x) -> int {
+    int n = 0;
+    while (x != 0) { x >>= 1; ++n; }
+    return n;
+  };
+  unsigned __int128 a = 0;
+  for (int i = 15; i >= 0; --i) a = (a << 8) | kc[i];
+  unsigned __int128 g1 = (static_cast<unsigned __int128>(kG1Hi[key_size_bytes - 1]) << 64) | kG1Lo[key_size_bytes - 1];
+  unsigned __int128 g2 = (static_cast<unsigned __int128>(kG2Hi[key_size_bytes - 1]) << 64) | kG2Lo[key_size_bytes - 1];
+
+  int bl_g1 = bitlen128(g1);
+  while (true) {
+    int bl_a = bitlen128(a);
+    if (bl_a < bl_g1) break;
+    a ^= (g1 << (bl_a - bl_g1));
+  }
+  unsigned __int128 prod = 0;
+  unsigned __int128 m = g2;
+  unsigned __int128 b = a;
+  while (b != 0) {
+    if (b & 1u) prod ^= m;
+    b >>= 1;
+    m <<= 1;
+  }
+  for (int i = 0; i < 16; ++i) kc_prime_out[i] = uint8_t((prod >> (8 * i)) & 0xFFu);
 }
 
 namespace {

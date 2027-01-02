@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <vector>
 
 int main(int argc, char** argv) {
   std::string replay_path;
@@ -20,6 +21,7 @@ int main(int argc, char** argv) {
   int workers = 4;
   bool enable_ws = true;
   bool apply_keys = false;
+  std::vector<std::string> tlv_paths;
   float snr_db = 10.0f;
 
   for (int i = 1; i < argc; ++i) {
@@ -35,6 +37,7 @@ int main(int argc, char** argv) {
     else if (a == "--snr" && i + 1 < argc) snr_db = float(std::atof(argv[++i]));
     else if (a == "--no-ws") enable_ws = false;
     else if (a == "--apply-keys") apply_keys = true;
+    else if (a == "--tlv" && i + 1 < argc) tlv_paths.push_back(argv[++i]);
     else if (a == "--pcapng" && i + 1 < argc) pcapng_out = argv[++i];
     else if (a == "--csv" && i + 1 < argc) csv_out = argv[++i];
   }
@@ -50,6 +53,12 @@ int main(int argc, char** argv) {
   cfg.det.snr_thresh_db = snr_db;
   rta::Engine eng(cfg);
 
+  for (const auto& tp : tlv_paths) {
+    std::string msg;
+    int n = eng.key_store().import_btstack_tlv(tp, &msg);
+    if (n > 0) std::printf("[TLV ] %s (%s)\n", msg.c_str(), tp.c_str());
+  }
+
   std::string err;
   auto t0 = std::chrono::steady_clock::now();
   bool ok = live ? eng.start_live(sock_path, lo_mhz, msps, &err)
@@ -59,26 +68,44 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  rta::EngineStats st{};
+  double fs_hz = double(msps) * 1e6;
   if (live) {
-    std::printf("[LIVE] Capturing %.2fs from %s (LO=%d MHz, WS=%s)...\n",
-                dur_s, sock_path.c_str(), lo_mhz, eng.wireshark_version().c_str());
+    std::printf("[LIVE] Waiting for SDR stream on %s (LO=%d MHz, %d MSps)...\n",
+                sock_path.c_str(), lo_mhz, msps);
+    std::fflush(stdout);
+    for (int w = 0; w < 200; ++w) {
+      if (eng.stats().samples > 0) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::printf("[LIVE] Streaming! Capturing %.2fs (WS=%s)...\n",
+                dur_s, eng.wireshark_version().c_str());
+    std::fflush(stdout);
     std::this_thread::sleep_for(std::chrono::milliseconds(int(dur_s * 1000.0)));
+    st = eng.stats();
+    fs_hz = eng.source_info().fs_hz;
     eng.stop();
   } else {
     eng.wait_until_drained(60000);
+    st = eng.stats();
+    fs_hz = eng.source_info().fs_hz;
   }
   if (apply_keys) {
+    if (!tlv_paths.empty()) eng.key_store().clear();
+    for (const auto& tp : tlv_paths) {
+      std::string msg;
+      int n = eng.key_store().import_btstack_tlv(tp, &msg);
+      if (n > 0) std::printf("[TLV ] %s (%s)\n", msg.c_str(), tp.c_str());
+    }
     auto rep = eng.apply_all_keys();
     std::printf("[KEYS] %s\n", rep.note.c_str());
     if (rep.redissected > 0) std::this_thread::sleep_for(std::chrono::milliseconds(500));
   }
   double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-  auto st = eng.stats();
-  double cap_s = double(st.samples) / std::max(1.0, eng.source_info().fs_hz);
+  double cap_s = double(st.samples) / std::max(1.0, fs_hz);
   std::printf("\n=== rt_analyzer_cli Summary ===\n");
   std::printf("Samples: %llu (%.2fs @ %.1f MSps) | Wall: %.3fs (%.2fx real-time)\n",
-              (unsigned long long)st.samples, cap_s, eng.source_info().fs_hz / 1e6,
+              (unsigned long long)st.samples, cap_s, fs_hz / 1e6,
               wall_s, cap_s > 0 ? wall_s / cap_s : 0.0);
   std::printf("Source:  records=%llu disc=%llu dropped=%llu\n",
               (unsigned long long)st.records, (unsigned long long)st.discontinuities,

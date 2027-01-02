@@ -159,8 +159,15 @@ void draw_devices_window(Engine& eng, UiState& st) {
       ImGui::InputText("##kpath", st.key_file_path, sizeof(st.key_file_path));
       ImGui::SameLine();
       if (ImGui::SmallButton("Load")) {
-        bool ok = eng.key_store().load_file(st.key_file_path);
-        st.key_status_msg = ok ? "Loaded keys.json" : "Key file not found / empty";
+        std::string kp(st.key_file_path);
+        if (kp.size() >= 4 && kp.substr(kp.size() - 4) == ".tlv") {
+          std::string msg;
+          int n = eng.key_store().import_btstack_tlv(kp, &msg);
+          st.key_status_msg = (n > 0) ? msg : ("TLV import failed: " + msg);
+        } else {
+          bool ok = eng.key_store().load_file(kp);
+          st.key_status_msg = ok ? "Loaded keys.json" : "Key file not found / empty";
+        }
       }
       ImGui::SameLine();
       if (ImGui::SmallButton("Save")) {

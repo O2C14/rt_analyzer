@@ -15,7 +15,7 @@ struct LinkInfo {
   uint32_t link_id = 0;
   PktKind  kind = PktKind::LE;
   std::string name;                  // "LE 0x50655DAB" / "BR LAP 0x15B554 UAP 0x74"
-  std::string central, peripheral;   // addresses if known ("AD:90:09:15:B5:54")
+  std::string central, peripheral;   // addresses if known ("11:22:33:44:55:66")
   uint32_t aa = 0, crc_init = 0;
   uint32_t lap = 0; int uap = -1;
   double   interval_ms = 0.0;
@@ -64,6 +64,8 @@ class ProtocolLayer {
     bool has_au_2 = false;
     bool has_en_rand = false;
     int  sres_count = 0;
+    int  key_size = 16;
+    bool has_clk26 = false;
     std::array<uint8_t, 16> au_rand_1{};
     std::array<uint8_t, 16> au_rand_2{};
     std::array<uint8_t, 16> en_rand{};
@@ -71,6 +73,12 @@ class ProtocolLayer {
   };
   virtual bool get_bredr_enc_params(uint32_t lap, BredrEncParams& out) const {
     (void)lap; (void)out; return false;
+  }
+  virtual bool get_le_smp_rands(uint32_t aa, std::array<uint8_t, 16>& r1_out,
+                                std::array<uint8_t, 16>& r2_out,
+                                uint16_t& ediv_out,
+                                std::array<uint8_t, 8>& rand_out) const {
+    (void)aa; (void)r1_out; (void)r2_out; (void)ediv_out; (void)rand_out; return false;
   }
   virtual void reset() = 0;
 };

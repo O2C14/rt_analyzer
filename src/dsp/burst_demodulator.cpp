@@ -108,10 +108,22 @@ class BurstDemodulatorImpl : public BurstDemodulator {
         demod_ble_burst(bb16_, rf_ch, rf_ch_alias, Phy::LE2M, job.s0, cfg_.fs_hz,
                         job.peak_snr_db, targets, cfg_, out);
 
-        // If no BLE 2M hit (and not already searched as ADV), try BLE 1M data
-        if (out.size() == start_out && !is_adv_ch) {
+        bool le2m_confirmed = false;
+        for (size_t i = start_out; i < out.size(); ++i) {
+          if (!out[i].aa_blind) le2m_confirmed = true;
+        }
+        // Only skip LE 1M if LE 2M produced a confirmed (non-blind) hit!
+        if (!le2m_confirmed && !is_adv_ch) {
+          size_t before_1m = out.size();
           demod_ble_burst(bb8_, rf_ch, rf_ch_alias, Phy::LE1M, job.s0, cfg_.fs_hz,
                           job.peak_snr_db, targets, cfg_, out);
+          bool le1m_confirmed = false;
+          for (size_t i = before_1m; i < out.size(); ++i) {
+            if (!out[i].aa_blind) le1m_confirmed = true;
+          }
+          if (le1m_confirmed && before_1m > start_out) {
+            out.erase(out.begin() + ptrdiff_t(start_out), out.begin() + ptrdiff_t(before_1m));
+          }
         }
       }
     }
@@ -243,11 +255,11 @@ class BurstDemodulatorImpl : public BurstDemodulator {
         int lim = std::min(avail_syms, max_pay_bits);
         int end_sym = lim;
         int quiet_run = 0;
-        float qthr = 0.12f * hit.sig_pwr;
+        float qthr = 0.06f * hit.sig_pwr;
         for (int qi = 0; qi < lim; ++qi) {
           if (pwr_[size_t(pay_start + qi * sps)] < qthr) {
-            if (++quiet_run >= 12) {
-              end_sym = std::max(0, qi - 11);
+            if (++quiet_run >= 16) {
+              end_sym = std::min(lim, qi + 4);
               break;
             }
           } else {
@@ -256,10 +268,12 @@ class BurstDemodulatorImpl : public BurstDemodulator {
         }
         if (end_sym >= 16) {
           size_t n_bits = size_t(std::min(max_pay_bits, ((end_sym + 7) / 8) * 8));
-          auto pay_res = sample_gfsk_cdr(fm_, float(pay_start), float(sps),
-                                         hit.cfo_rad_gfsk, hit.fm_amp, n_bits, false);
-          all_bits.insert(all_bits.end(), pay_res.bits.begin(), pay_res.bits.end());
-          br_ppm = pay_res.timing_ppm;
+          auto full_res = sample_gfsk_cdr(fm_, tr_start, float(sps),
+                                          hit.cfo_rad_gfsk, hit.fm_amp, 58 + n_bits, false);
+          if (full_res.bits.size() >= 58) {
+            all_bits = std::move(full_res.bits);
+            br_ppm = full_res.timing_ppm;
+          }
         }
       }
 

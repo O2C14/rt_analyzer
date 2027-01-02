@@ -21,6 +21,15 @@ void aes128_encrypt_block(const uint8_t key[16], const uint8_t in[16], uint8_t o
 // Returns 16-byte session key SK in MSB-first order ready for AES-CCM.
 std::array<uint8_t, 16> ble_derive_sk(const uint8_t ltk_be[16], const uint8_t skd_ota[16]);
 
+// BLE Legacy Pairing Short Term Key derivation (Bluetooth Core Spec Vol 3 Part H §2.2.4 s1):
+//   tk_be:     16-byte Temporary Key (MSB-first; all zeros for Just Works).
+//   srand_ota: 16-byte Responder Pairing Random (OTA LSB-first).
+//   mrand_ota: 16-byte Initiator Pairing Random (OTA LSB-first).
+// Returns 16-byte STK in MSB-first order.
+std::array<uint8_t, 16> ble_legacy_derive_stk(const uint8_t tk_be[16],
+                                              const uint8_t srand_ota[16],
+                                              const uint8_t mrand_ota[16]);
+
 // BLE AES-128-CCM encryption (for unit tests & verification).
 //   sk_be: 16-byte session key (MSB-first).
 //   iv_ota: 8-byte IVm(4) || IVs(4) (OTA LSB-first).
@@ -56,6 +65,21 @@ void bredr_e0_crypt(const uint8_t* kc_prime, size_t kc_len,
                     const uint8_t bd_addr[6], uint32_t clk26,
                     const uint8_t* in, size_t nbytes,
                     std::vector<uint8_t>& out);
+
+// Classic BR/EDR Legacy SAFER+ E1 authentication (Vol 2 Part H §3.3):
+//   Derives 4-byte SRES and 12-byte ACO from 16-byte Link Key, 16-byte AU_RAND, 6-byte BD_ADDR.
+void bredr_e1(const uint8_t key[16], const uint8_t rand16[16],
+              const uint8_t bd_addr[6], uint8_t sres_out[4], uint8_t aco_out[12]);
+
+// Classic BR/EDR Legacy SAFER+ E3 encryption key generation (Vol 2 Part H §3.3):
+//   Derives 16-byte Kc from 16-byte Link Key, 16-byte EN_RAND, 12-byte COF (ACO).
+void bredr_e3(const uint8_t key[16], const uint8_t en_rand[16],
+              const uint8_t cof[12], uint8_t kc_out[16]);
+
+// Classic BR/EDR Legacy E0 key size reduction Kc -> Kc' (Vol 2 Part H §4.3):
+//   key_size_bytes in [1..16]; for L=16, kc_prime_out == kc.
+void bredr_kc_to_kc_prime(const uint8_t kc[16], int key_size_bytes,
+                          uint8_t kc_prime_out[16]);
 
 // Classic BR/EDR Secure Connections AES-CCM (Bluetooth Core Spec Vol 2 Part H §9.1).
 // Builds the 13-byte ACL-U nonce:

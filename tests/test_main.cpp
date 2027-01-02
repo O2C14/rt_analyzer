@@ -15,6 +15,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <fstream>
 #include <cstring>
 #include <random>
 #include <thread>
@@ -29,7 +30,7 @@ static int g_fails = 0;
 
 // 1. BLE Whitening & Forward/Reverse CRC-24
 static void test_ble_crc24() {
-  std::vector<uint8_t> pdu = {0x40, 0x0C, 0x54, 0xB5, 0x15, 0x09, 0x90, 0xAD,
+  std::vector<uint8_t> pdu = {0x40, 0x0C, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
                               0x05, 0x09, 0x42, 0x54, 0x35, 0x34};
   for (uint32_t ci : {0x555555u, 0x123456u, 0xABCDEFu, 0x000001u, 0xFFFFFFu}) {
     auto crc = ble_crc24_bytes(pdu.data(), pdu.size(), ci);
@@ -177,7 +178,7 @@ static void test_wireshark_bridge() {
   CHECK(ws->start(cfg, &err), "WiresharkBridge start");
 
   // Build valid BLE ADV_IND DLT 256 packet
-  std::vector<uint8_t> pdu = {0x40, 0x0C, 0x54, 0xB5, 0x15, 0x09, 0x90, 0xAD,
+  std::vector<uint8_t> pdu = {0x40, 0x0C, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
                               0x05, 0x09, 0x42, 0x54, 0x35, 0x34};
   auto crc = ble_crc24_bytes(pdu.data(), pdu.size(), kBleAdvCrcInit);
   pdu.insert(pdu.end(), crc.begin(), crc.end());
@@ -1032,6 +1033,185 @@ void test_classic_aes_ccm_4b_mic_crc() {
   std::printf("[PASS] test_classic_aes_ccm_4b_mic_crc\n");
 }
 
+
+void test_bredr_legacy_e0_crypto() {
+  // Official Bluetooth Core Spec Vol 2 Part G 搂10.1 (4 tests of E1)
+  struct E1Vec { const char* k; const char* r; const char* bd; const char* sres; const char* aco; };
+  const E1Vec e1_vecs[4] = {
+    {"00000000000000000000000000000000", "00000000000000000000000000000000", "000000000000", "056c0fe6", "48afcdd4bd40fef76693b113"},
+    {"159dd9f43fc3d328efba0cd8a861fa57", "bc3f30689647c8d7c5a03ca80a91eceb", "7ca89b233c2d", "8d5205c5", "3ed75df4abd9af638d144e94"},
+    {"45298d06e46bac21421ddfbed94c032b", "0891caee063f5da1809577ff94ccdcfb", "c62f19f6ce98", "00507e5f", "2a5f19fbf60907e69f39ca9f"},
+    {"35949a914225fabad91995d226de1d92", "0ecd61782b4128480c05dc45542b1b8c", "f428f0e624b3", "80e5629c", "a6fe4dcde3924611d3cc6ba1"},
+  };
+  for (int i = 0; i < 4; ++i) {
+    std::vector<uint8_t> k, r, bd, es, ea;
+    hex_to_bytes(e1_vecs[i].k, k);
+    hex_to_bytes(e1_vecs[i].r, r);
+    hex_to_bytes(e1_vecs[i].bd, bd);
+    hex_to_bytes(e1_vecs[i].sres, es);
+    hex_to_bytes(e1_vecs[i].aco, ea);
+    uint8_t sres[4], aco[12];
+    bredr_e1(k.data(), r.data(), bd.data(), sres, aco);
+    CHECK(std::memcmp(sres, es.data(), 4) == 0, "Core Spec E1 SRES vector match");
+    CHECK(std::memcmp(aco, ea.data(), 12) == 0, "Core Spec E1 ACO vector match");
+  }
+
+  // Official Bluetooth Core Spec Vol 2 Part G 搂10.5 (4 tests of E3)
+  struct E3Vec { const char* k; const char* r; const char* aco; const char* kc; };
+  const E3Vec e3_vecs[4] = {
+    {"00000000000000000000000000000000", "00000000000000000000000000000000", "48afcdd4bd40fef76693b113", "cc802aecc7312285912e90af6a1e1154"},
+    {"34e86915d20c485090a6977931f96df5", "950e604e655ea3800fe3eb4a28918087", "68f4f472b5586ac5850f5f74", "c1beafea6e747e304cf0bd7734b0a9e2"},
+    {"35cf77b333c294671d426fa79993a133", "6a8ebcf5e6e471505be68d5eb8a3200c", "658d791a9554b77c0b2f7b9f", "a3032b4df1cceba8adc1a04427224299"},
+    {"b9f90c53206792b1826838b435b87d4d", "5ecd6d75db322c75b6afbd799cb18668", "63f701c7013238bbf88714ee", "ea520cfc546b00eb7c3a6cea3ecb39ed"},
+  };
+  for (int i = 0; i < 4; ++i) {
+    std::vector<uint8_t> k, r, aco, ekc;
+    hex_to_bytes(e3_vecs[i].k, k);
+    hex_to_bytes(e3_vecs[i].r, r);
+    hex_to_bytes(e3_vecs[i].aco, aco);
+    hex_to_bytes(e3_vecs[i].kc, ekc);
+    uint8_t kc[16];
+    bredr_e3(k.data(), r.data(), aco.data(), kc);
+    CHECK(std::memcmp(kc, ekc.data(), 16) == 0, "Core Spec E3 Kc vector match");
+  }
+
+  // Kc -> Kc' (L=16 identity, L=7 reduced)
+  uint8_t kc_in[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+  uint8_t kcp16[16], kcp7[16];
+  bredr_kc_to_kc_prime(kc_in, 16, kcp16);
+  CHECK(std::memcmp(kc_in, kcp16, 16) == 0, "Kc->Kc' L=16 identity");
+  bredr_kc_to_kc_prime(kc_in, 7, kcp7);
+  CHECK(std::memcmp(kc_in, kcp7, 16) != 0, "Kc->Kc' L=7 reduced");
+
+  // E0 encrypt/decrypt round-trip including 2-byte encrypted CRC-16
+  uint8_t bd_le[6] = {0x2c, 0x7f, 0x94, 0x56, 0x0f, 0x1b};
+  uint32_t clk26 = 0x02001a5fu;
+  uint8_t pay_hdr = uint8_t(0x02u | (8u << 3));
+  const uint8_t pt[8] = {0x04, 0x00, 0x40, 0x00, 'T', 'E', 'S', 'T'};
+  std::vector<uint8_t> bb = {pay_hdr};
+  bb.insert(bb.end(), pt, pt + 8);
+  auto crc = bt_compute_crc16(bb.data(), bb.size(), bd_le[3]);
+  std::vector<uint8_t> pt_and_crc(pt, pt + 8);
+  pt_and_crc.push_back(crc[0]);
+  pt_and_crc.push_back(crc[1]);
+
+  std::vector<uint8_t> enc, dec;
+  bredr_e0_crypt(kcp16, 16, bd_le, clk26, pt_and_crc.data(), pt_and_crc.size(), enc);
+  CHECK(enc != pt_and_crc, "E0 ciphertext differs from plaintext");
+  bredr_e0_crypt(kcp16, 16, bd_le, clk26, enc.data(), enc.size(), dec);
+  CHECK(dec == pt_and_crc, "E0 decrypt recovers plaintext + encrypted CRC-16");
+  std::printf("[PASS] test_bredr_legacy_e0_crypto (4x E1 + 4x E3 Core Spec vectors + Kc' + E0)\n");
+}
+
+void test_ble_legacy_stk() {
+  // Core Spec Vol 3 Part H 搂D.1 s1 test vector (TK=0)
+  // r1 (Srand BE) = 0x000F0E0D0C0B0A091122334455667788
+  // r2 (Mrand BE) = 0x010203040506070899AABBCCDDEEFF00
+  // Expected s1(0, r1, r2) = 0x9A1FE1F0E8B0F49B5B4216AE796DA062
+  uint8_t tk0[16] = {};
+  std::vector<uint8_t> r1_be, r2_be, exp_stk;
+  hex_to_bytes("000F0E0D0C0B0A091122334455667788", r1_be);
+  hex_to_bytes("010203040506070899AABBCCDDEEFF00", r2_be);
+  hex_to_bytes("9A1FE1F0E8B0F49B5B4216AE796DA062", exp_stk);
+  uint8_t r1_ota[16], r2_ota[16];
+  for (int i = 0; i < 16; ++i) {
+    r1_ota[i] = r1_be[size_t(15 - i)];
+    r2_ota[i] = r2_be[size_t(15 - i)];
+  }
+  auto stk = ble_legacy_derive_stk(tk0, r1_ota, r2_ota);
+  CHECK(std::memcmp(stk.data(), exp_stk.data(), 16) == 0, "Core Spec BLE Legacy s1 (STK) vector match");
+  std::printf("[PASS] test_ble_legacy_stk\n");
+}
+
+void test_btstack_tlv_import() {
+  const std::string tlv_path = "/tmp/test_tlv_11-22-33-44-55-66.tlv";
+  std::vector<uint8_t> bin;
+  const char hdr[8] = {'B','T','s','t','a','c','k', 0x01};
+  bin.insert(bin.end(), hdr, hdr + 8);
+  auto put_be32 = [&](uint32_t v) {
+    bin.push_back(uint8_t((v >> 24) & 0xFF));
+    bin.push_back(uint8_t((v >> 16) & 0xFF));
+    bin.push_back(uint8_t((v >> 8) & 0xFF));
+    bin.push_back(uint8_t(v & 0xFF));
+  };
+  // BTL0: Classic Link Key
+  uint8_t btl0[32] = {};
+  btl0[0] = 1;
+  uint8_t peer_mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+  std::memcpy(btl0 + 4, peer_mac, 6);
+  for (int i = 0; i < 16; ++i) btl0[10 + i] = uint8_t(0x10 + i);
+  btl0[28] = 7;
+  put_be32(0x42544C00u); put_be32(32); bin.insert(bin.end(), btl0, btl0 + 32);
+  // BTL1: added then deleted (len=0 tombstone)
+  put_be32(0x42544C01u); put_be32(32); bin.insert(bin.end(), btl0, btl0 + 32);
+  put_be32(0x42544C01u); put_be32(0);
+  // BTD0: BLE LTK
+  uint8_t btd0[60] = {};
+  btd0[0] = 1;
+  std::memcpy(btd0 + 8, peer_mac, 6);
+  for (int i = 0; i < 16; ++i) btd0[30 + i] = uint8_t(0xA0 + i);
+  btd0[56] = 16;  // key_size
+  btd0[59] = 1;   // secure_connection
+  put_be32(0x42544400u); put_be32(60); bin.insert(bin.end(), btd0, btd0 + 60);
+
+  {
+    std::ofstream ofs(tlv_path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(bin.data()), std::streamsize(bin.size()));
+  }
+  KeyStore ks;
+  std::string summary;
+  int n = ks.import_btstack_tlv(tlv_path, &summary);
+  std::remove(tlv_path.c_str());
+  CHECK(n == 2, "Imported 2 active keys (1 Classic LK + 1 BLE LTK, tombstone ignored)");
+  auto ents = ks.entries();
+  CHECK(ents.size() == 2, "KeyStore has 2 entries");
+  bool got_cl = false, got_le = false;
+  for (const auto& e : ents) {
+    CHECK(e.bd_addr.size() == 6 && e.bd_addr[0] == 0x11 && e.bd_addr[5] == 0x66,
+          "Parsed local BD_ADDR from TLV filename");
+    if (e.type == KeyType::BredrLinkKey && e.target == "AA:BB:CC:DD:EE:FF" && e.key_bytes[0] == 0x10) got_cl = true;
+    if (e.type == KeyType::BleLtk && e.target == "AA:BB:CC:DD:EE:FF" && e.key_bytes[0] == 0xA0) got_le = true;
+  }
+  CHECK(got_cl && got_le, "Both Classic LK and BLE LTK extracted accurately");
+  std::printf("[PASS] test_btstack_tlv_import (%s)\n", summary.c_str());
+}
+
+
+void test_e0_full_payload_header_decrypt() {
+  // End-to-end Core Spec Vol 2 Part B 搂6.6 E0 test:
+  // Encrypts [Payload Header (2B) || Payload Body (8B L2CAP) || CRC-16 (2B)] starting at byte 0!
+  uint8_t lk[16] = {0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x01};
+  uint8_t master_bd_le[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+  uint8_t uap = master_bd_le[3];
+  uint8_t au_rand[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+  uint8_t en_rand[16] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+  uint8_t sres[4], aco[12], kc[16], kcp[16];
+  bredr_e1(lk, au_rand, master_bd_le, sres, aco);
+  bredr_e3(lk, en_rand, aco, kc);
+  bredr_kc_to_kc_prime(kc, 16, kcp);
+
+  // Plaintext 2-DH1: 2B payload header (LLID=2, plen=8) + 8B L2CAP + 2B CRC-16
+  uint8_t plain_bb[12] = {uint8_t(0x02u | (8u << 3)), 0x00,
+                          0x04, 0x00, 0x01, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0, 0};
+  auto crc = bt_compute_crc16(plain_bb, 10, uap);
+  plain_bb[10] = crc[0];
+  plain_bb[11] = crc[1];
+
+  uint32_t clk26 = 0x00123456u;
+  std::vector<uint8_t> enc_bb, dec_bb;
+  bredr_e0_crypt(kcp, 16, master_bd_le, clk26, plain_bb, 12, enc_bb);
+  CHECK(enc_bb[0] != plain_bb[0] || enc_bb[1] != plain_bb[1], "E0 encrypts Payload Header bytes 0..1");
+
+  // Decrypt entire buffer from byte 0, recover LLID=2, plen=8, and verify CRC-16
+  bredr_e0_crypt(kcp, 16, master_bd_le, clk26, enc_bb.data(), enc_bb.size(), dec_bb);
+  uint8_t dec_llid = dec_bb[0] & 0x03u;
+  int dec_plen = int((dec_bb[0] >> 3) | ((dec_bb[1] & 0x1Fu) << 5));
+  CHECK(dec_llid == 2 && dec_plen == 8, "Decrypted E0 Payload Header yields LLID=2, plen=8");
+  auto cc = bt_compute_crc16(dec_bb.data(), 2 + size_t(dec_plen), uap);
+  CHECK(cc[0] == dec_bb[10] && cc[1] == dec_bb[11], "Decrypted E0 CRC-16 matches over [pay_hdr || pt]");
+  std::printf("[PASS] test_e0_full_payload_header_decrypt\n");
+}
+
 int main() {
   test_ble_crc24();
   test_classic_bch();
@@ -1050,6 +1230,10 @@ int main() {
   test_dm1_fec23_whitening_order();
   test_bredr_sc_h4_h5_h3_and_ccm();
   test_classic_aes_ccm_4b_mic_crc();
+  test_bredr_legacy_e0_crypto();
+  test_ble_legacy_stk();
+  test_btstack_tlv_import();
+  test_e0_full_payload_header_decrypt();
   if (g_fails) {
     std::fprintf(stderr, "\n=== FAILED: %d checks ===\n", g_fails);
     return 1;

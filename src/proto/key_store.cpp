@@ -2,8 +2,11 @@
 #include "proto/bt_crypto.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <cctype>
+#include <map>
 #include <sstream>
 #include <sys/stat.h>
 
@@ -272,6 +275,122 @@ bool KeyStore::target_matches_bredr(const std::string& target, uint32_t lap,
     if (t.substr(6, 6) == (lap_buf + 2)) return true;
   }
   return false;
+}
+
+int KeyStore::import_btstack_tlv(const std::string& path, std::string* summary_out) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    if (summary_out) *summary_out = "Cannot open TLV: " + path;
+    return 0;
+  }
+  std::vector<uint8_t> buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  if (buf.size() < 8 || std::memcmp(buf.data(), "BTstack", 7) != 0) {
+    if (summary_out) *summary_out = "Invalid BTstack TLV header";
+    return 0;
+  }
+
+  // Parse optional local BD_ADDR from filename (e.g. *_04-68-74-04-79-6A.tlv)
+  std::vector<uint8_t> local_mac;
+  {
+    std::string base = path;
+    auto sl = base.find_last_of("/\\");
+    if (sl != std::string::npos) base = base.substr(sl + 1);
+    for (size_t i = 0; i + 17 <= base.size(); ++i) {
+      char sep = base[i + 2];
+      if (sep != '-' && sep != ':') continue;
+      bool ok = true;
+      for (int g = 0; g < 6 && ok; ++g) {
+        if (!std::isxdigit(static_cast<unsigned char>(base[i + g * 3])) ||
+            !std::isxdigit(static_cast<unsigned char>(base[i + g * 3 + 1]))) ok = false;
+        if (g < 5 && base[i + g * 3 + 2] != sep) ok = false;
+      }
+      if (ok) {
+        std::vector<uint8_t> tmp;
+        if (hex_to_bytes(base.substr(i, 17), tmp) && tmp.size() == 6) {
+          local_mac = std::move(tmp);
+          break;
+        }
+      }
+    }
+  }
+
+  // Replay log-structured TLV records (4B BE tag, 4B BE len, value; len==0 deletes)
+  std::map<uint32_t, std::vector<uint8_t>> latest;
+  size_t pos = 8;
+  while (pos + 8 <= buf.size()) {
+    uint32_t tag = (uint32_t(buf[pos]) << 24) | (uint32_t(buf[pos + 1]) << 16) |
+                   (uint32_t(buf[pos + 2]) << 8) | uint32_t(buf[pos + 3]);
+    uint32_t len = (uint32_t(buf[pos + 4]) << 24) | (uint32_t(buf[pos + 5]) << 16) |
+                   (uint32_t(buf[pos + 6]) << 8) | uint32_t(buf[pos + 7]);
+    pos += 8;
+    if (pos + len > buf.size()) break;
+    if (len == 0) {
+      latest.erase(tag);
+    } else {
+      latest[tag].assign(buf.begin() + ptrdiff_t(pos), buf.begin() + ptrdiff_t(pos + len));
+    }
+    pos += len;
+  }
+
+  auto is_all_zero = [](const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) if (p[i] != 0) return false;
+    return true;
+  };
+  auto fmt_mac = [](const uint8_t m[6]) {
+    char b[24];
+    std::snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X",
+                  m[0], m[1], m[2], m[3], m[4], m[5]);
+    return std::string(b);
+  };
+
+  int n_classic = 0, n_ble = 0;
+  for (const auto& kv : latest) {
+    uint32_t tag = kv.first;
+    const auto& v = kv.second;
+    if ((tag & 0xFFFFFF00u) == 0x42544C00u && v.size() >= 26) {
+      // 'B','T','L',idx -> link_key_nvm_t: seq_nr(4), bd_addr(6), link_key(16), [pad(2), type(4)]
+      const uint8_t* mac = v.data() + 4;
+      const uint8_t* lk  = v.data() + 10;
+      if (is_all_zero(mac, 6) || is_all_zero(lk, 16)) continue;
+      uint32_t lk_type = (v.size() >= 32)
+          ? (uint32_t(v[28]) | (uint32_t(v[29]) << 8) | (uint32_t(v[30]) << 16) | (uint32_t(v[31]) << 24))
+          : 0u;
+      KeyEntry ke;
+      ke.type = KeyType::BredrLinkKey;
+      ke.target = fmt_mac(mac);
+      ke.key_bytes.assign(lk, lk + 16);
+      ke.bd_addr = local_mac;
+      ke.label = "TLV Classic (t=" + std::to_string(lk_type) + ") " + ke.target;
+      ke.enabled = true;
+      add_or_update(ke);
+      n_classic++;
+    } else if ((tag & 0xFFFFFF00u) == 0x42544400u && v.size() >= 60) {
+      // 'B','T','D',idx -> le_device_db_entry_t: seq(4), addr_type(4), addr(6), irk(16), ltk(16), ediv(2), rand(8), key_size(1), auth(1), authz(1), sc(1)
+      uint32_t addr_type = uint32_t(v[4]) | (uint32_t(v[5]) << 8) | (uint32_t(v[6]) << 16) | (uint32_t(v[7]) << 24);
+      if (addr_type == 0xFFu) continue;
+      const uint8_t* mac = v.data() + 8;
+      const uint8_t* ltk = v.data() + 30;
+      uint8_t key_size = v[56];
+      uint8_t sc = v[59];
+      if (key_size == 0 || is_all_zero(ltk, 16)) continue;
+      KeyEntry ke;
+      ke.type = KeyType::BleLtk;
+      ke.target = fmt_mac(mac);
+      ke.key_bytes.assign(ltk, ltk + 16);
+      ke.bd_addr = local_mac;
+      ke.label = std::string("TLV BLE ") + (sc ? "SC " : "Legacy ") + ke.target;
+      ke.enabled = true;
+      add_or_update(ke);
+      n_ble++;
+    }
+  }
+  int total = n_classic + n_ble;
+  if (summary_out) {
+    char sb[128];
+    std::snprintf(sb, sizeof(sb), "Imported TLV: %d Classic LK, %d BLE LTK", n_classic, n_ble);
+    *summary_out = sb;
+  }
+  return total;
 }
 
 }  // namespace rta

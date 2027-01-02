@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
   bool auto_start = false;
   bool show_mhdt = false;
   bool show_qhs = false;
+  std::vector<std::string> tlv_paths;
   double speed = 1.0;
   double quit_after = 0.0;
   int lo_mhz = 2442;
@@ -56,6 +57,7 @@ int main(int argc, char** argv) {
     else if (a == "--auto-start") auto_start = true;
     else if (a == "--show-mhdt") show_mhdt = true;
     else if (a == "--show-qhs") show_qhs = true;
+    else if (a == "--tlv" && i + 1 < argc) tlv_paths.push_back(argv[++i]);
     else if (a == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
     else if (a == "--lo" && i + 1 < argc) lo_mhz = std::atoi(argv[++i]);
     else if (a == "--msps" && i + 1 < argc) msps = std::atoi(argv[++i]);
@@ -123,6 +125,7 @@ int main(int argc, char** argv) {
   st.replay_speed = float(speed);
   st.show_mhdt = show_mhdt;
   st.show_qhs = show_qhs;
+  for (const auto& tp : tlv_paths) eng.key_store().import_btstack_tlv(tp);
   std::snprintf(st.key_file_path, sizeof(st.key_file_path), "%s", eng.key_store().last_path().c_str());
 
   if (!replay_path.empty()) {

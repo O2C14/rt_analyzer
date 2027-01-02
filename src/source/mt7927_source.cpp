@@ -12,6 +12,11 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace rta {
 
@@ -251,8 +256,18 @@ class Mt7927Source : public IqSource {
 
  private:
   void reader_loop() {
+    // Pin DMA reader thread to highest-clock big core if available
+    {
+      long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+      if (ncpu > 1) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(int(ncpu - 1), &cs);
+        ::pthread_setaffinity_np(::pthread_self(), sizeof(cs), &cs);
+      }
+    }
     const size_t rec_sz = size_t(rec_sz_);
-    const size_t batch_recs = 128;
+    const size_t batch_recs = 512;
     std::vector<uint8_t> raw(rec_sz * batch_recs);
     std::vector<uint32_t> wf0(batch_recs * 1024);
 
@@ -298,10 +313,18 @@ class Mt7927Source : public IqSource {
         // Band 0 layout: 512 groups of 4 uint32 words; words [0],[1] are WF0 samples (1024/record)
         const uint32_t* pay = w + 4;
         uint32_t* dst = wf0.data() + out_n;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (size_t k = 0; k < 512; k += 4) {
+          uint32x4x4_t v = vld4q_u32(pay + 4 * k);
+          uint32x4x2_t pair = {{v.val[0], v.val[1]}};
+          vst2q_u32(dst + 2 * k, pair);
+        }
+#else
         for (size_t k = 0; k < 512; ++k) {
           dst[2 * k]     = pay[4 * k];
           dst[2 * k + 1] = pay[4 * k + 1];
         }
+#endif
         out_n += 1024;
       }
 

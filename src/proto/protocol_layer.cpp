@@ -204,6 +204,10 @@ struct PiconetState {
   int      crc_fail_streak = 0;
   bool     has_au_m = false, has_au_s = false, has_en_rand = false;
   int      sres_count = 0;
+  int      enc_key_size = 16;
+  bool     has_clk27 = false;
+  uint32_t clk27_base = 0;
+  double   clk27_t0_us = 0.0;
   std::array<uint8_t, 16> au_rand_m{};
   std::array<uint8_t, 16> au_rand_s{};
   std::array<uint8_t, 16> en_rand{};
@@ -271,10 +275,18 @@ std::optional<BrDecoded> try_decode_classic(uint32_t hdr18_raw, const std::vecto
           }
         }
         if (!d.has_aes_mic) {
-          d.payload.assign(dewh.begin() + 2, dewh.begin() + 2 + plen);
-          d.bb_payload.assign(dewh.begin(), dewh.begin() + 4 + plen);
+          if (d.crc_ok) {
+            d.payload.assign(dewh.begin() + 2, dewh.begin() + 2 + plen);
+            d.bb_payload.assign(dewh.begin(), dewh.begin() + 4 + plen);
+          } else {
+            // Preserve full dewhitened buffer for Legacy E0 (Payload Header itself is encrypted!)
+            d.payload.assign(dewh.begin() + 2, dewh.end());
+            d.bb_payload = std::move(dewh);
+          }
         }
       } else {
+        d.crc_checked = true;
+        d.crc_ok = false;
         d.payload.assign(dewh.begin() + 2, dewh.end());
         d.bb_payload = std::move(dewh);
       }
@@ -323,13 +335,82 @@ std::optional<BrDecoded> try_decode_classic(uint32_t hdr18_raw, const std::vecto
             d.bb_payload.assign(dewh.begin(), dewh.begin() + ptrdiff_t(hsz + size_t(plen) + 6));
           }
         }
+        if (!d.crc_ok && !d.has_aes_mic && ptype == 0x3 && hsz == 1) {
+          // Single-bit CRC-16 repair for DM1 LMP packets (plen 1..17)
+          if ((dewh[0] & 0x03u) == 0x03u && plen >= 1 && plen <= 17 &&
+              hsz + size_t(plen) + 2 <= dewh.size()) {
+            size_t tot_bytes = hsz + size_t(plen) + 2;
+            int hit_bit = -1;
+            int hit_cnt = 0;
+            for (size_t bit_i = 0; bit_i < tot_bytes * 8; ++bit_i) {
+              dewh[bit_i >> 3] ^= uint8_t(1u << (bit_i & 7));
+              auto cc1 = bt_compute_crc16(dewh.data(), hsz + size_t(plen), uap);
+              bool ok1 = (cc1[0] == dewh[hsz + size_t(plen)] && cc1[1] == dewh[hsz + size_t(plen) + 1]);
+              dewh[bit_i >> 3] ^= uint8_t(1u << (bit_i & 7));
+              if (ok1) {
+                hit_bit = int(bit_i);
+                if (++hit_cnt > 1) break;
+              }
+            }
+            if (hit_cnt == 1 && hit_bit >= 0) {
+              dewh[size_t(hit_bit) >> 3] ^= uint8_t(1u << (hit_bit & 7));
+              d.llid = uint8_t(dewh[0] & 0x03u);
+              plen = int((dewh[0] >> 3) & 0x1Fu);
+              d.pay_len = plen;
+              d.crc_ok = true;
+            }
+          }
+          // Block-0 byte-0 header repair for 17-byte LMP auth/enc DM1 (op 11/17)
+          if (!d.crc_ok && dewh.size() >= 20 &&
+              ((dewh[1] >> 1) == 11 || (dewh[1] >> 1) == 17) && dewh[0] != 0x8Fu) {
+            uint8_t saved = dewh[0];
+            dewh[0] = 0x8Fu;
+            auto cc0 = bt_compute_crc16(dewh.data(), 18, uap);
+            if (cc0[0] == dewh[18] && cc0[1] == dewh[19]) {
+              d.llid = 3;
+              plen = 17;
+              d.pay_len = 17;
+              d.crc_ok = true;
+            } else {
+              dewh[0] = saved;
+            }
+          }
+        }
         if (!d.has_aes_mic) {
-          d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.begin() + ptrdiff_t(hsz + size_t(plen)));
-          d.bb_payload.assign(dewh.begin(), dewh.begin() + ptrdiff_t(hsz + size_t(plen) + 2));
+          if (d.crc_ok) {
+            d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.begin() + ptrdiff_t(hsz + size_t(plen)));
+            d.bb_payload.assign(dewh.begin(), dewh.begin() + ptrdiff_t(hsz + size_t(plen) + 2));
+          } else {
+            // Preserve full dewhitened buffer for Legacy E0 (Payload Header itself is encrypted!)
+            d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.end());
+            d.bb_payload = std::move(dewh);
+          }
         }
       } else {
-        d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.end());
-        d.bb_payload = std::move(dewh);
+        d.crc_checked = true;
+        d.crc_ok = false;
+        // Block-0 byte-0 header repair when corrupted byte 0 gave plen > available bytes
+        if (ptype == 0x3 && hsz == 1 && dewh.size() >= 20 &&
+            ((dewh[1] >> 1) == 11 || (dewh[1] >> 1) == 17) && dewh[0] != 0x8Fu) {
+          uint8_t saved = dewh[0];
+          dewh[0] = 0x8Fu;
+          auto cc0 = bt_compute_crc16(dewh.data(), 18, uap);
+          if (cc0[0] == dewh[18] && cc0[1] == dewh[19]) {
+            d.llid = 3;
+            plen = 17;
+            d.pay_len = 17;
+            d.crc_ok = true;
+            d.payload.assign(dewh.begin() + 1, dewh.begin() + 18);
+            d.bb_payload.assign(dewh.begin(), dewh.begin() + 20);
+          } else {
+            dewh[0] = saved;
+            d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.end());
+            d.bb_payload = std::move(dewh);
+          }
+        } else {
+          d.payload.assign(dewh.begin() + ptrdiff_t(hsz), dewh.end());
+          d.bb_payload = std::move(dewh);
+        }
       }
     } else {
       d.payload = dewh;
@@ -358,6 +439,11 @@ struct LeConnState {
   bool     has_skdm = false, has_skds = false;
   std::array<uint8_t, 16> skd{};
   std::array<uint8_t, 8>  iv{};
+  bool     has_smp_r1 = false, has_smp_r2 = false;
+  std::array<uint8_t, 16> smp_r1{};
+  std::array<uint8_t, 16> smp_r2{};
+  uint16_t enc_ediv = 0;
+  std::array<uint8_t, 8>  enc_rand{};
 };
 
 class ProtocolLayerImpl : public ProtocolLayer {
@@ -425,10 +511,26 @@ class ProtocolLayerImpl : public ProtocolLayer {
     out.has_au_2 = st.has_au_s;
     out.has_en_rand = st.has_en_rand;
     out.sres_count = st.sres_count;
+    out.key_size = st.enc_key_size;
+    out.has_clk26 = st.has_clk27;
     out.au_rand_1 = st.au_rand_m;
     out.au_rand_2 = st.au_rand_s;
     out.en_rand = st.en_rand;
     out.sres_ota = st.sres_ota;
+    return true;
+  }
+
+  bool get_le_smp_rands(uint32_t aa, std::array<uint8_t, 16>& r1_out,
+                        std::array<uint8_t, 16>& r2_out,
+                        uint16_t& ediv_out,
+                        std::array<uint8_t, 8>& rand_out) const override {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = le_conns_.find(aa);
+    if (it == le_conns_.end() || !(it->second.has_smp_r1 && it->second.has_smp_r2)) return false;
+    r1_out = it->second.smp_r1;
+    r2_out = it->second.smp_r2;
+    ediv_out = it->second.enc_ediv;
+    rand_out = it->second.enc_rand;
     return true;
   }
 
@@ -748,7 +850,9 @@ class ProtocolLayerImpl : public ProtocolLayer {
           if (llid == 3 && !c.enc_started) {
             uint8_t op = pay[0];
             if (op == 0x03 && plen >= 23) {
-              // LL_ENC_REQ: Rand(8), EDIV(2), SKDm(8) @ [11..18], IVm(4) @ [19..22]
+              // LL_ENC_REQ: Rand(8) @ [1..8], EDIV(2) @ [9..10], SKDm(8) @ [11..18], IVm(4) @ [19..22]
+              std::memcpy(c.enc_rand.data(), pay + 1, 8);
+              c.enc_ediv = uint16_t(pay[9] | (uint16_t(pay[10]) << 8));
               std::memcpy(c.skd.data(), pay + 11, 8);
               std::memcpy(c.iv.data(), pay + 19, 4);
               c.has_skdm = true;
@@ -759,11 +863,20 @@ class ProtocolLayerImpl : public ProtocolLayer {
               std::memcpy(c.iv.data() + 4, pay + 9, 4);
               c.has_skds = true;
               pkt.enc_state = EncState::Plaintext;
-            } else if (op == 0x05) {
-              // LL_START_ENC_REQ -> subsequent packets are encrypted
+            } else if (op == 0x05 && plen == 1) {
+              // LL_START_ENC_REQ itself is 1-byte plaintext; subsequent packets are encrypted
+              c.enc_started = true;
+              c.enc_state = EncState::Encrypted;
+              pkt.enc_state = EncState::Plaintext;
+            } else if (c.has_skdm && c.has_skds && plen == 5) {
+              // Encrypted LL_START_ENC_RSP (1B op + 4B MIC) even if 1B LL_START_ENC_REQ was missed
               c.enc_started = true;
               c.enc_state = EncState::Encrypted;
               pkt.enc_state = EncState::Encrypted;
+            } else if (op == 0x0B) {
+              // LL_PAUSE_ENC_RSP -> encryption paused
+              c.enc_started = false;
+              pkt.enc_state = EncState::Plaintext;
             } else if (op <= 0x2F) {
               pkt.enc_state = EncState::Plaintext;
               if (c.enc_state == EncState::Unknown) c.enc_state = EncState::Plaintext;
@@ -778,6 +891,17 @@ class ProtocolLayerImpl : public ProtocolLayer {
             if (looks_like_ble_l2cap_plaintext(pay, plen)) {
               pkt.enc_state = EncState::Plaintext;
               if (c.enc_state == EncState::Unknown) c.enc_state = EncState::Plaintext;
+              // Capture SMP Pairing Random (CID=0x0006, opcode=0x04, 16B random) for Legacy STK
+              uint16_t cid = uint16_t(pay[2] | (uint16_t(pay[3]) << 8));
+              if (cid == 0x0006 && plen >= 21 && pay[4] == 0x04) {
+                if (!c.has_smp_r1) {
+                  std::memcpy(c.smp_r1.data(), pay + 5, 16);
+                  c.has_smp_r1 = true;
+                } else {
+                  std::memcpy(c.smp_r2.data(), pay + 5, 16);
+                  c.has_smp_r2 = true;
+                }
+              }
             } else if (plen >= 5) {
               pkt.enc_state = EncState::Encrypted;
               c.enc_state = EncState::Encrypted;
@@ -1055,6 +1179,9 @@ class ProtocolLayerImpl : public ProtocolLayer {
           resp.uap_locked = true;
           resp.uap_crc_verified = true;
           resp.clk_locked = true;
+          resp.clk27_base = f.clk27;
+          resp.clk27_t0_us = ts_us;
+          resp.has_clk27 = true;
           publish_targets_locked();
         }
       }
@@ -1100,6 +1227,12 @@ class ProtocolLayerImpl : public ProtocolLayer {
         std::lock_guard<std::mutex> lk(mtx_);
         auto pit = piconets_.find(lap);
         PiconetState* pst = (pit != piconets_.end()) ? &pit->second : nullptr;
+        if (pst && pst->has_clk27 && pkt.clk6 >= 0) {
+          int64_t est = int64_t(pst->clk27_base) + std::llround((ts_us - pst->clk27_t0_us) / 625.0);
+          int diff = ((pkt.clk6 - int(est & 0x3F)) & 0x3F);
+          if (diff > 31) diff -= 64;
+          pkt.clk26 = int32_t((est + diff) & 0x3FFFFFFu);
+        }
         if (decoded->has_aes_mic) {
           // CRC-16 matched at +plen+4: unambiguously BR/EDR SC AES-CCM encrypted (with 4-byte MIC)
           pkt.enc_state = EncState::Encrypted;
@@ -1119,26 +1252,42 @@ class ProtocolLayerImpl : public ProtocolLayer {
           if (decoded->llid == 3 && !decoded->payload.empty()) {
             uint8_t lmp_op = static_cast<uint8_t>(decoded->payload[0] >> 1);
             if (lmp_op == 11 && pst && decoded->payload.size() >= 17) {
-              // LMP_au_rand (16B random number in OTA LSB-first order)
-              if (pst->has_au_m && pst->has_au_s && !pst->enc_started) {
-                pst->has_au_m = false;
-                pst->has_au_s = false;
-                pst->sres_count = 0;
-              }
-              if (!pst->has_au_m) {
-                std::memcpy(pst->au_rand_m.data(), decoded->payload.data() + 1, 16);
-                pst->has_au_m = true;
-              } else {
-                std::memcpy(pst->au_rand_s.data(), decoded->payload.data() + 1, 16);
-                pst->has_au_s = true;
+              // LMP_au_rand (16B random number in OTA LSB-first order); ignore ARQ retransmissions
+              const uint8_t* r16 = decoded->payload.data() + 1;
+              bool dup_m = pst->has_au_m && (std::memcmp(pst->au_rand_m.data(), r16, 16) == 0);
+              bool dup_s = pst->has_au_s && (std::memcmp(pst->au_rand_s.data(), r16, 16) == 0);
+              if (!dup_m && !dup_s) {
+                if (pst->has_au_m && pst->has_au_s && !pst->enc_started) {
+                  pst->has_au_m = false;
+                  pst->has_au_s = false;
+                  pst->sres_count = 0;
+                }
+                if (!pst->has_au_m) {
+                  std::memcpy(pst->au_rand_m.data(), r16, 16);
+                  pst->has_au_m = true;
+                } else {
+                  std::memcpy(pst->au_rand_s.data(), r16, 16);
+                  pst->has_au_s = true;
+                }
               }
             } else if (lmp_op == 12 && pst && decoded->payload.size() >= 5) {
-              // LMP_sres (4B response in OTA LSB-first order)
-              if (pst->sres_count < 2) {
-                std::memcpy(pst->sres_ota[size_t(pst->sres_count)].data(),
-                            decoded->payload.data() + 1, 4);
+              // LMP_sres (4B response in OTA LSB-first order); ignore ARQ retransmissions
+              const uint8_t* s4 = decoded->payload.data() + 1;
+              bool dup = false;
+              for (int si = 0; si < pst->sres_count; ++si) {
+                if (std::memcmp(pst->sres_ota[size_t(si)].data(), s4, 4) == 0) {
+                  dup = true;
+                  break;
+                }
+              }
+              if (!dup && pst->sres_count < 2) {
+                std::memcpy(pst->sres_ota[size_t(pst->sres_count)].data(), s4, 4);
                 pst->sres_count++;
               }
+            } else if (lmp_op == 16 && pst && decoded->payload.size() >= 2) {
+              // LMP_encryption_key_size_req: payload[1] = key size in octets (1..16)
+              int ks = int(decoded->payload[1]);
+              if (ks >= 1 && ks <= 16) pst->enc_key_size = ks;
             } else if (lmp_op == 17 && pst) {
               // LMP_start_encryption_req: next ACL/LMP packets will be encrypted
               if (decoded->payload.size() >= 17) {
@@ -1174,9 +1323,10 @@ class ProtocolLayerImpl : public ProtocolLayer {
             pkt.raw_cipher = decoded->payload;
             if (pst) pst->enc_state = EncState::Encrypted;
           }
-        } else if (decoded->crc_checked && !decoded->crc_ok && decoded->hec_ok && !decoded->payload.empty()) {
-          // HEC valid + CRC fail on ACL payload is the signature of E0-encrypted payload
-          pkt.raw_cipher = decoded->payload;
+        } else if (decoded->crc_checked && !decoded->crc_ok && decoded->hec_ok && !decoded->bb_payload.empty()) {
+          // HEC valid + CRC fail on ACL payload is the signature of Legacy E0-encrypted payload.
+          // Core Spec Vol 2 Part B 搂6.6: E0 encrypts [Payload Header || Payload Body || CRC-16] from byte 0!
+          pkt.raw_cipher = decoded->bb_payload;
           if (pst) {
             pst->crc_fail_streak++;
             if (pst->enc_started || pst->crc_fail_streak >= 3) {

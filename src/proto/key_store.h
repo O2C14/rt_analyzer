@@ -44,6 +44,9 @@ class KeyStore {
 
   bool load_file(const std::string& path = "");
   bool save_file(const std::string& path = "") const;
+  // Import Classic Link Keys ('BTL*') and BLE LTKs ('BTD*') from a BTstack POSIX .tlv file.
+  // Returns number of imported keys (0 on failure or empty).
+  int import_btstack_tlv(const std::string& path, std::string* summary_out = nullptr);
 
   uint32_t add_or_update(const KeyEntry& entry);
   bool remove(uint32_t id);

@@ -151,6 +151,7 @@ struct Packet {
   uint32_t lap = 0;                 // BR/EDR
   int      uap = -1;                // BR/EDR UAP (-1 unknown)
   int      clk6 = -1;               // BR/EDR CLK1-6 used for dewhitening (-1 unknown)
+  int32_t  clk26 = -1;              // BR/EDR 26-bit CLK[26:1] derived from FHS + clk6 (-1 unknown)
   int      lt_addr = -1;            // BR/EDR LT_ADDR
   uint32_t link_id = 0;             // stable id of the BLE connection / Classic piconet (0 = none/advertising)
   int      direction = 0;           // 0 unknown, 1 central->peripheral (M->S), 2 peripheral->central (S->M)
